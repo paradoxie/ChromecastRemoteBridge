@@ -48,6 +48,28 @@ swiftc \
 cp "${ROOT_DIR}/Resources/Info.plist" "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/Info.plist"
 
 app_path="${TMP_BUILD_DIR}/${APP_NAME}.app"
+if [[ -d "${ROOT_DIR}/Resources/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  echo "正在编译应用图标..."
+  if ! icon_log="$(xcrun actool "${ROOT_DIR}/Resources/AppIcon.icon" \
+    --compile "${app_path}/Contents/Resources" \
+    --optimization space \
+    --output-format human-readable-text \
+    --warnings --errors \
+    --output-partial-info-plist "${TMP_BUILD_DIR}/icon-partial.plist" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region zh_CN \
+    --target-device mac \
+    --minimum-deployment-target 14.0 \
+    --platform macosx 2>&1)"; then
+    echo "$icon_log" >&2
+    exit 1
+  fi
+elif [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
+  cp "${ROOT_DIR}/Resources/AppIcon.icns" "${app_path}/Contents/Resources/AppIcon.icns"
+  plutil -remove CFBundleIconName "${app_path}/Contents/Info.plist" >/dev/null 2>&1 || true
+fi
 bash "${ROOT_DIR}/scripts/build_qwen_runtime.sh" "$app_path"
 echo "正在签名..."
 sign_args=(--force --sign "$SIGN_IDENTITY")

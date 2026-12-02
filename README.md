@@ -78,9 +78,9 @@
 
 ## 直接下载安装（免编译）
 
-1.0.12 的 Apple 芯片版安装包已用 Developer ID 签名并通过 Apple 公证，适用于 macOS 14.0 及以上版本。打开 DMG 后将 App 拖入「应用程序」即可安装。
+1.0.13 的 Apple 芯片版安装包已用 Developer ID 签名并通过 Apple 公证，适用于 macOS 14.0 及以上版本。打开 DMG 后将 App 拖入「应用程序」即可安装。
 
-[下载公证版 DMG](https://github.com/paradoxie/ChromecastRemoteBridge/releases/download/v1.0.12/ChromecastRemoteBridge-1.0.12-macOS-arm64.dmg) · [1.0.12 更新说明](docs/releases/1.0.12.md) · [GitHub Releases](https://github.com/paradoxie/ChromecastRemoteBridge/releases)
+[下载公证版 DMG](https://github.com/paradoxie/ChromecastRemoteBridge/releases/download/v1.0.13/ChromecastRemoteBridge-1.0.13-macOS-arm64.dmg) · [1.0.13 更新说明](docs/releases/1.0.13.md) · [GitHub Releases](https://github.com/paradoxie/ChromecastRemoteBridge/releases)
 
 ---
 
