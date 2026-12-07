@@ -5,6 +5,34 @@ import XCTest
 @testable import ChromecastRemoteBridge
 
 final class VoiceOverlayTests: XCTestCase {
+    func testActiveStagesCanBeDistinguishedWithMotionDisabled() {
+        let stages: [RemoteVoiceOverlayState] = [.preparing, .recording, .finalizing, .writing]
+        XCTAssertEqual(Set(stages.map(\.indicatorSymbol)).count, stages.count)
+        XCTAssertEqual(stages.map(\.progressLabel), ["准备听写", nil, "正在识别", "正在输入"])
+    }
+
+    @MainActor func testFailureRegainsItsCompactFrameAfterModelOffer() async throws {
+        let app = NSApplication.shared
+        let existing = Set(app.windows.map(ObjectIdentifier.init))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = QwenModelStore(transfer: QwenModelDownload(directory: directory))
+        let overlay = RemoteVoiceOverlayController(modelStore: { _ in store }, visibleFrame: { NSRect(x: -97_000, y: 0, width: 1000, height: 800) })
+        defer { overlay.hideImmediately() }
+        let failure = RemoteVoiceOverlayState.failed("系统听写中断，请重新开始")
+        overlay.present(failure)
+        let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { !existing.contains(ObjectIdentifier($0)) })
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let compactFrame = panel.frame
+        overlay.present(.modelOffer(message: "下载增强模型", model: .fast, recoveredTurn: nil, containsPreview: false))
+        try await Task.sleep(for: .milliseconds(100))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(panel.frame.height, compactFrame.height)
+        overlay.present(failure)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(panel.frame, compactFrame)
+    }
+
     @MainActor private func accessibleContent(of panel: NSPanel) throws -> NSHostingView<AnyView> {
         let content = try XCTUnwrap(panel.contentView as? NSHostingView<AnyView>)
         content.rootView = AnyView(content.rootView.environment(\.accessibilityEnabled, true))

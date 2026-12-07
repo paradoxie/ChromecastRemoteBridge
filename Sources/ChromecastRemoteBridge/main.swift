@@ -755,6 +755,15 @@ enum RemoteVoiceOverlayState: Equatable {
         default: nil
         }
     }
+
+    var indicatorSymbol: String {
+        switch self {
+        case .preparing: "hourglass"
+        case .finalizing: "waveform"
+        case .writing: "arrow.up.doc.fill"
+        default: "mic.fill"
+        }
+    }
 }
 
 final class RemoteVoiceOverlayModel: ObservableObject {
@@ -925,7 +934,10 @@ final class RemoteVoiceOverlayController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.animationBehavior = .none
-        panel.contentView = NSHostingView(rootView: AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore).padding(14)))
+        let content = NSHostingView(rootView: AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore).padding(14)))
+        // 窗口由当前状态定位，旧卡片的最小尺寸会把下一条提示推到屏幕下方。
+        content.sizingOptions = []
+        panel.contentView = content
         self.panel = panel
         return panel
     }
@@ -1068,7 +1080,11 @@ private struct RemoteVoiceOverlayView: View {
             let energy = currentVoiceEnergy
             HStack(spacing: 14) {
                 liquidBadgeIcon(time: t, energy: energy, isWaveMode: isWaveMode)
-                RemoteVoiceLiquidDots(levels: model.levels, time: t, isWaveMode: isWaveMode, reduceMotion: reduceMotion)
+                if reduceMotion, let label = model.state.progressLabel {
+                    Text(label).font(.system(size: 12, weight: .medium))
+                } else {
+                    RemoteVoiceLiquidDots(levels: model.levels, time: t, isWaveMode: isWaveMode, reduceMotion: reduceMotion)
+                }
             }
             .padding(.horizontal, 4)
         }
@@ -1078,7 +1094,6 @@ private struct RemoteVoiceOverlayView: View {
 
     private func liquidBadgeIcon(time: TimeInterval, energy: CGFloat, isWaveMode: Bool) -> some View {
         let pulse: CGFloat = reduceMotion ? 1.0 : 1.0 + CGFloat(sin(time * 3.8)) * 0.025 + energy * 0.055
-        let iconName = model.state == .finalizing ? "waveform" : (model.state == .writing ? "arrow.up.doc.fill" : "mic.fill")
         let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
         return ZStack {
             shape
@@ -1109,7 +1124,7 @@ private struct RemoteVoiceOverlayView: View {
                     ),
                     lineWidth: 0.8
                 )
-            Image(systemName: iconName)
+            Image(systemName: model.state.indicatorSymbol)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
