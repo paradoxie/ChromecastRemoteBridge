@@ -83,6 +83,7 @@ struct Decoder {
             };
             auto q = rotate(proj("q_proj", 16), "q_norm.weight"), k = rotate(proj("k_proj", 8), "k_norm.weight"), v = proj("v_proj", 8);
             if (pos) {
+                // Vocabulary lookahead can roll the cursor back into an already evaluated cache.
                 auto append = [&](const std::optional<array> &prev, array next) {
                     if (!prev || prev->shape(2) < pos) throw std::runtime_error("invalid ASR cache position");
                     auto prefix = prev->shape(2) == pos ? *prev : mx::slice(*prev, {0, 0, 0, 0}, {1, 8, pos, head});

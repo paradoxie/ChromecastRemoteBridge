@@ -21,6 +21,9 @@ static void bridge_fft_frame(FFTSetup fft, DSPSplitComplex *z, const float *audi
     vDSP_fft_zip(fft, z, 1, 9, FFT_FORWARD);
 }
 
+/* Broadband noise can produce a short transcript. Require steady energy even
+ * in the loudest 20 ms, and a diffuse spectrum, to preserve short words and
+ * sustained voiced sounds inside an otherwise quiet recording. */
 static int bridge_steady_noise(const float *audio, int count) {
     if (count < 16000) return 0;
     float low = FLT_MAX, high = 0;
@@ -56,6 +59,8 @@ static int bridge_steady_noise(const float *audio, int count) {
     return expf(logs / 109) > 0.45f * (sum / 109);
 }
 
+/* A quiet recording needs no spectral filtering. Estimate the floor across the
+ * utterance so an immediate first word is never mistaken for a noise sample. */
 static float *bridge_reduce_noise(const float *audio, int count) {
     if (count < 16000 || count > INT_MAX - 2048) return NULL;
     int frames = 1 + (count + bridge_fft + bridge_hop) / bridge_hop, valid = frames - 7;

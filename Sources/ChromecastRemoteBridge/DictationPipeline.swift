@@ -519,6 +519,8 @@ final class DictationPipeline {
                 }
                 self.pump()
             }
+            // 预览也使用整段离线识别。只有最后一帧完全相同时才复用结果。
+            // 跨停顿拼接的预览只用于显示，写入时需要从第一帧核对。
             if turn.failureHint == .setupRequired, let message = turn.error {
                 finishPart(.failed(message, hint: .setupRequired))
             } else if skip == 0, part.last, let preview = turn.seg.preview, preview.range == 0..<part.recognitionEnd {
@@ -537,6 +539,7 @@ final class DictationPipeline {
             let pause = full ? nil : Self.previewPause(in: turn.samples, after: prefix.end, lastPreviewEnd: turn.seg.preview?.range.upperBound ?? 0)
             let range = prefix.end ..< (pause ?? end)
             turn.seg.previewAttemptEnd = range.upperBound
+            // 长句降低重算频率，让已松键的录音优先完成。
             let interval = min(48_000, max(17_600, count / 2))
             turn.seg.nextPreview = turn.closing ? Int.max : (pause.map { $0 + 17_600 } ?? (count + interval))
             busy = true

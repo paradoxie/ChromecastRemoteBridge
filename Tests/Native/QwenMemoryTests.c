@@ -5,6 +5,44 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static void test_vocabulary_splitting_against_guard_page(
+    int (*split_words)(const char *, const char **, size_t *, int)
+) {
+    /* Place each NUL-terminated word list directly before an unreadable guard page so any
+     * off-by-one advance past the trailing NUL faults immediately, even without ASan. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *region = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(region != MAP_FAILED);
+    assert(mprotect(region + page, page, PROT_NONE) == 0);
+
+    const struct { const char *input; int expected; const char *first; const char *last; } cases[] = {
+        { "", 0, NULL, NULL },
+        { "GitHub", 1, "GitHub", "GitHub" },
+        { "A\nB\nC", 3, "A", "C" },
+        { "A\nB\n", 2, "A", "B" },
+        { "\nAlpha\n\nBeta", 2, "Alpha", "Beta" },
+        { "\n\n\n\nGitHub", 1, "GitHub", "GitHub" },
+        { "one\ntwo\nthree\nfour", 3, "one", "three" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len = strlen(cases[i].input);
+        char *buf = (char *)(region + page - (len + 1));
+        memcpy(buf, cases[i].input, len + 1);
+        const char *starts[4] = {0};
+        size_t lengths[4] = {0};
+        int limit = i == 6 ? 3 : 4;
+        int got = split_words(buf, starts, lengths, limit);
+        assert(got == cases[i].expected);
+        if (got > 0) {
+            assert(lengths[0] == strlen(cases[i].first) && memcmp(starts[0], cases[i].first, lengths[0]) == 0);
+            assert(lengths[got - 1] == strlen(cases[i].last) && memcmp(starts[got - 1], cases[i].last, lengths[got - 1]) == 0);
+        }
+    }
+    assert(munmap(region, 2 * page) == 0);
+}
 
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -16,7 +54,13 @@ int main(int argc, char **argv) {
     int (*reserve)(size_t) = dlsym(lib, "bridge_reserve_workspace");
     void (*linear)(float *, const float *, const float *, const float *, int, int, int) = dlsym(lib, "qwen_linear");
     void (*mapped)(float *, const float *, const uint8_t *, const float *, int, int, int) = dlsym(lib, "bridge_linear_mapped");
-    assert(threads && widen && reserve && release && linear && mapped);
+    int (*split_words)(const char *, const char **, size_t *, int) = dlsym(lib, "bridge_split_vocabulary_words");
+    char *(*with_vocab)(void *, const float *, int, const char *) = dlsym(lib, "bridge_transcribe_with_vocabulary");
+    char *(*stream)(void *, const float *, int) = dlsym(lib, "qwen_transcribe_stream");
+    assert(threads && widen && reserve && release && linear && mapped && split_words && with_vocab && stream);
+
+    test_vocabulary_splitting_against_guard_page(split_words);
+    assert(with_vocab(NULL, NULL, 0, "GitHub") == NULL);
 
     enum { count = 65536, rows = 19, cols = 67, tokens = 5 };
     uint8_t *bytes = malloc(1 + count * sizeof(uint16_t));

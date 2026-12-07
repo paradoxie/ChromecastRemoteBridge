@@ -111,4 +111,31 @@ final class VoiceOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.model.state, .hidden)
         XCTAssertTrue(overlay.model.transcript.isEmpty)
     }
+
+    @MainActor func testIdleNoticeDoesNotOverwriteActiveOrRecoverableOverlay() {
+        _ = NSApplication.shared
+        let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -96_000, y: 0, width: 1000, height: 800) })
+        defer { overlay.hideImmediately() }
+
+        overlay.showNoticeIfIdle("🖱 鼠标模式已开启")
+        XCTAssertEqual(overlay.model.state, .notice("🖱 鼠标模式已开启"))
+        overlay.showNoticeIfIdle("⌨️ 已切回普通按键模式")
+        XCTAssertEqual(overlay.model.state, .notice("⌨️ 已切回普通按键模式"))
+
+        overlay.showRecovery(turn: 2, reason: .unconfirmed, canRetry: true)
+        overlay.showNoticeIfIdle("请在设置中关联当前语音遥控器的按键")
+        XCTAssertEqual(overlay.model.state, .recoverable(turn: 2, reason: .unconfirmed))
+
+        overlay.present(.review(original: "旧句", candidate: "新句", canReplace: true, note: nil))
+        overlay.showNoticeIfIdle("🖱 鼠标模式已开启")
+        XCTAssertEqual(overlay.model.state, .review(original: "旧句", candidate: "新句", canReplace: true, note: nil))
+
+        overlay.showRecording()
+        overlay.showNoticeIfIdle("已关联这只遥控器")
+        XCTAssertEqual(overlay.model.state, .recording)
+
+        overlay.showCompleted("测试完成", canRetry: true)
+        overlay.showNoticeIfIdle("🖱 鼠标模式已开启")
+        XCTAssertEqual(overlay.model.state, .completed("测试完成"))
+    }
 }

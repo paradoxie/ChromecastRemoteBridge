@@ -114,7 +114,9 @@ enum QwenModel: String {
     nonisolated static func digest(_ file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        var hash = SHA256(), buffer = [UInt8](repeating: 0, count: 1024 * 1024)
+        var hash = SHA256()
+        // 大文件逐块复用缓冲区，避免 Foundation 在同一任务里保留整份模型的临时数据。
+        var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
         try buffer.withUnsafeMutableBytes { bytes in
             while true {
                 try Task.checkCancellation()
@@ -334,6 +336,7 @@ final class QwenSpeech {
     }
 
     private func scheduleUnload() {
+        // 听写间隔较长时让出统一内存。连续发言复用已经加载的权重。
         idleRelease?.cancel(); idleRelease = nil
         guard context != nil else { return }
         let deadline = lastUse + min(normalRetention, pressureLimit)
@@ -373,6 +376,7 @@ final class QwenSpeech {
             guard prompt.withCString({ set(context, $0) }) == 0 else { return .failed("常用词加载失败") }
             clearPrompt = set
         }
+        // 同一上下文还会接收普通听写；离开专名重识别后立即清除提示。
         defer { if let clearPrompt, clearPrompt(context, nil) != 0 { unload() } }
         var clearPreview: SetPreviewCheck?
         if let preview, let check = symbol("bridge_set_preview_check", as: SetPreviewCheck.self) {

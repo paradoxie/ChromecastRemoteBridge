@@ -619,26 +619,29 @@ enum SystemEventPoster {
     private static func postDoubleModifier(_ modifierName: String) {
         guard let spec = KeymapStore.modifier(named: modifierName) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
-        func send(_ down: Bool) {
-            guard let event = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: down) else { return }
+        func makeEvent(_ down: Bool) -> CGEvent? {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: down) else { return nil }
             event.type = .flagsChanged
             event.flags = CGEventFlags(rawValue: down ? UInt64(spec.flag.rawValue) | spec.deviceBits | 0x100 : 0x100)
-            event.post(tap: .cghidEventTap)
+            return event
         }
         for delay in [0.0, 0.14] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                send(true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { send(false) }
+                guard let down = makeEvent(true), let up = makeEvent(false) else { return }
+                down.post(tap: .cghidEventTap)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { up.post(tap: .cghidEventTap) }
             }
         }
     }
 
     private static func postMediaKey(_ keyType: Int32) {
-        for flag: Int32 in [0xA, 0xB] {
+        func makeEvent(_ flag: Int32) -> CGEvent? {
             NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-                               context: nil, subtype: 8, data1: Int((keyType << 16) | (flag << 8)), data2: -1)?
-                .cgEvent?.post(tap: .cghidEventTap)
+                               context: nil, subtype: 8, data1: Int((keyType << 16) | (flag << 8)), data2: -1)?.cgEvent
         }
+        guard let down = makeEvent(0xA), let up = makeEvent(0xB) else { return }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
     }
 }
 
@@ -2377,7 +2380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTrustedState = trusted
         BridgeLogger.shared.log("ChromecastRemoteBridge 启动完成（默认鼠标模式），辅助功能权限: \(trusted ? "已授权" : "未授权")")
         refreshStatusUI()
-        voiceOverlay.present(.notice("🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键 · 按右下角信号源键切普通模式）"), autoHide: 1.6)
+        voiceOverlay.showNoticeIfIdle("🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键 · 按右下角信号源键切普通模式）", duration: 1.6)
         accessibilityPoll.repeating(2.0) { [weak self] in
             self?.keyMonitor.retryAfterPermissionChange()
             self?.refreshStatusUI()
@@ -2540,7 +2543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if usage == 0x0041, !isRepeat, let key = keyMonitor.sourceIdentity, let mic = voiceMonitor.activeDevice {
                 pairedKeys = pairedKeys.filter { $0.value != mic }
                 pairedKeys[key] = mic; consumingBindingKey = true; viewModel.awaitingKeyBinding = false
-                voiceOverlay.present(.notice("已关联这只遥控器"))
+                voiceOverlay.showNoticeIfIdle("已关联这只遥控器", duration: 3)
             }
             return
         }
@@ -2592,7 +2595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !viewModel.isForwardingEnabled { recordSignal("\(name) → 跳过：转发已暂停", updateMenu: false) }
             else if !isRepeat {
                 guard code == "voice" || keyMatchesMicrophone() else {
-                    voiceOverlay.present(.notice("请在设置中关联当前语音遥控器的按键")); return
+                    voiceOverlay.showNoticeIfIdle("请在设置中关联当前语音遥控器的按键", duration: 3); return
                 }
                 toggleRemoteDictation(code: code)
             }

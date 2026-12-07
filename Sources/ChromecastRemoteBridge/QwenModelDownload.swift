@@ -27,6 +27,7 @@ struct QwenModelDownload {
     var payload: URL { work.appendingPathComponent("files") }
     var automatic: URL { work.appendingPathComponent("automatic") }
     static func size(_ url: URL) -> Int {
+        // URLResourceValues 会缓存第一次读取的长度，续传必须使用刚落盘的实际字节数。
         var info = stat()
         return stat(url.path, &info) == 0 ? Int(info.st_size) : 0
     }
@@ -47,6 +48,7 @@ struct QwenModelDownload {
     func run(report: @escaping Report) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+        // A shared lock sequences space commitments for models stored on the same volume.
         let fd = Darwin.open(directory.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(fd) }
@@ -69,6 +71,7 @@ struct QwenModelDownload {
                 report(.verifying(file.name), saved)
                 if try QwenModelStore.digest(existing) == file.sha {
                     if fm.fileExists(atPath: part.path) { try fm.removeItem(at: part) }
+                    // 已校验文件只读复用；新模型发布前，原来的听写引擎仍可使用旧目录。
                     do { try fm.linkItem(at: existing, to: part) }
                     catch { try checkSpace(); try fm.copyItem(at: existing, to: part) }
                     reused += 1; continue
@@ -82,6 +85,7 @@ struct QwenModelDownload {
         for file in missing { try await fetch(file, report: report) }
         try Task.checkCancellation()
         report(.installing, total)
+        // 交换目录后若进程退出，暂存目录里可能留下旧模型的修复标记和其他文件。
         let names = Set(files.map(\.name))
         for item in try fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil) where !names.contains(item.lastPathComponent) {
             try fm.removeItem(at: item)
@@ -132,6 +136,7 @@ struct QwenModelDownload {
                     report(.verifying(file.name), base + offset)
                     if try QwenModelStore.digest(part) == file.sha { return }
                     try FileManager.default.removeItem(at: part)
+                    // 旧断点也可能损坏，只有从零获取的文件才足以判定下载源返回了坏数据。
                     if resumed { changedMode = true } else { corrupt.insert(i) }
                     lastError = TransferError.integrity(file.name)
                     report(.waiting("校验未通过，正在重新获取该文件"), base)

@@ -307,6 +307,7 @@ struct DictationTarget {
     }
 
     private static func showsPlaceholder(_ field: AXUIElement, at position: Position) -> Bool {
+        // 网页占位提示也会被计入字符数。只有编辑器明确标记为空时才能整段写入。
         guard position.length == 0, let placeholder = field.string(kAXPlaceholderValueAttribute),
               !placeholder.isEmpty, position.count == placeholder.utf16.count else { return false }
         return field.string(kAXValueAttribute) == placeholder
@@ -322,6 +323,7 @@ struct DictationTarget {
         let count = (field.attr(kAXNumberOfCharactersAttribute) as? Int).flatMap { $0 >= range.location + range.length && $0 != NSNotFound ? $0 : nil }
         var position = Position(location: range.location, length: range.length, count: count)
         if checkPlaceholder {
+            // Chromium 的范围有时忽略占位符，此时字段中最多只有这一个字符。
             position.emptyParagraph = (position.count == 1 && range.length == 0 && range.location == 1 && field.string(kAXValueAttribute) == "\n")
                 || showsPlaceholder(field, at: position)
         }
@@ -387,6 +389,8 @@ struct DictationTarget {
         guard after != before || before.emptyParagraph || changedDuringInput else { return false }
         let length = text.utf16.count
         guard before.location >= 0, before.location <= Int.max - length else { return false }
+        // 空的网页段落可能有一个占位换行，第一次输入会把它替换掉。
+        // Codex 也会把整段占位提示计入字符数。此时输入后整个字段应当恰好等于听写原文。
         if after.count == length, before.emptyParagraph || before.count == before.length {
             return read(CFRange(location: 0, length: length)) == text
         }

@@ -91,25 +91,42 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
     return complete ? chosen : greedy;
 }
 
+int bridge_split_vocabulary_words(const char *words, const char **starts, size_t *lengths, int limit) {
+    if (!words || !*words || strnlen(words, 4097) > 4096 || limit <= 0) return 0;
+    int count = 0;
+    while (*words && count < limit) {
+        size_t length = strcspn(words, "\n");
+        if (length) {
+            starts[count] = words;
+            lengths[count] = length;
+            count++;
+        }
+        words += length + (words[length] != '\0');
+    }
+    return count;
+}
+
 char *bridge_transcribe_with_vocabulary(qwen_ctx_t *ctx, const float *samples, int count, const char *words) {
     if (!ctx || !samples || count <= 0) return NULL;
-    if (!words || !*words || strnlen(words, 4097) > 4096) return qwen_transcribe_audio(ctx, samples, count);
+    const char *starts[dictation_max_words];
+    size_t lengths[dictation_max_words];
+    int word_count = bridge_split_vocabulary_words(words, starts, lengths, dictation_max_words);
+    if (!word_count) return qwen_transcribe_audio(ctx, samples, count);
     qwen_tokenizer_t *tokenizer = dictation_tokenizer(ctx);
     if (!tokenizer) return NULL;
     struct dictation_vocabulary vocab = {0};
     char spelling[4098] = " ";
-    for (int n = 0; *words && n < dictation_max_words; n++) {
-        size_t length = strcspn(words, "\n");
-        memcpy(spelling + 1, words, length);
+    for (int n = 0; n < word_count; n++) {
+        size_t length = lengths[n];
+        memcpy(spelling + 1, starts[n], length);
         spelling[length + 1] = '\0';
-        for (int offset = 0; length && offset <= 1; offset++) {
+        for (int offset = 0; offset <= 1; offset++) {
             int size = 0, j = 0;
             int *tokens = qwen_tokenizer_encode(tokenizer, spelling + offset, &size);
             while (tokens && j < size && tokens[j] >= 0 && tokens[j] < QWEN_TOKEN_ENDOFTEXT && tokens[j] < ctx->config.vocab_size) j++;
             if (size > 0 && j == size) vocab.forms[vocab.count++] = (struct dictation_form){tokens, size};
             else free(tokens);
         }
-        words += length + (words[length] != '\0');
     }
     // The context already serializes inference. Borrow the list for this call so retries start clean.
     ctx->dictation_words = vocab.count ? &vocab : NULL;
