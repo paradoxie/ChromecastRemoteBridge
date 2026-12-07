@@ -1,5 +1,5 @@
 /* Included in the pinned CPU decoder, where the normalized output state is available. */
-static void dictation_embed(float *dst, const qwen_decoder_t *decoder, int token, int width);
+static void tok_embed_bf16_to_f32(float *dst, const qwen_decoder_t *decoder, int token, int width);
 enum { dictation_max_words = 32, dictation_max_forms = 2 * dictation_max_words };
 
 struct dictation_form { int *tokens, count; };
@@ -48,6 +48,7 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
     if (greedy < 0 || greedy >= QWEN_TOKEN_ENDOFTEXT) return greedy;
     const char *piece = qwen_tokenizer_decode(tokenizer, greedy);
     while (*piece == ' ') piece++;
+    // Keep spelled-out initials and numbers. A lone G is insufficient evidence for GitHub.
     if ((isalpha((unsigned char)piece[0]) && !piece[1]) ||
         piece[strspn(piece, "0123456789.,!?-:;/()[] ")] == '\0') return greedy;
 
@@ -60,6 +61,7 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
         while (prefix && memcmp(form->tokens, history + used - prefix, prefix * sizeof(int)) != 0) prefix--;
         positions[i] = prefix;
         int next = form->tokens[prefix];
+        // A fragment can also begin an unrelated word. Give it less weight than a complete name.
         float score = dictation_token_score(ctx, next) + (form->count == 1 ? 2.8f : 1.0f);
         if (score > best) { best = score; chosen = next; }
     }
@@ -70,9 +72,11 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
         else if (++positions[i] == form->count) return chosen;
     }
 
+    // Only commit a fragment if ordinary decoding completes the name. The next real step
+    // overwrites the speculative cache rows. Long names can still match after a natural prefix.
     int saved_length = ctx->kv_cache_len, next = chosen, complete = 0, pending = 1;
     for (int step = 0; step < 4 && pending && !complete; step++) {
-        dictation_embed(embedding, &ctx->decoder, next, ctx->config.dec_hidden);
+        tok_embed_bf16_to_f32(embedding, &ctx->decoder, next, ctx->config.dec_hidden);
         next = qwen_decoder_forward(ctx, embedding);
         pending = 0;
         for (int i = 0; i < ctx->dictation_words->count; i++) {
@@ -105,8 +109,9 @@ char *bridge_transcribe_with_vocabulary(qwen_ctx_t *ctx, const float *samples, i
             if (size > 0 && j == size) vocab.forms[vocab.count++] = (struct dictation_form){tokens, size};
             else free(tokens);
         }
-        words += length + (*words != '\0');
+        words += length + (words[length] != '\0');
     }
+    // The context already serializes inference. Borrow the list for this call so retries start clean.
     ctx->dictation_words = vocab.count ? &vocab : NULL;
     char *text = qwen_transcribe_audio(ctx, samples, count);
     ctx->dictation_words = NULL;

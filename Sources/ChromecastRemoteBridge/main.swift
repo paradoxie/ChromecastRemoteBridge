@@ -608,8 +608,9 @@ enum SystemEventPoster {
 
     private static func postKey(keyCode: UInt16, modifierNames: [String]) {
         let flags = CGEventFlags(rawValue: UInt64(KeymapStore.chordFlags(modifierNames).rawValue))
-        for down in [true, false] {
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) else { return }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else { return }
+        for event in [down, up] {
             event.flags = flags
             event.post(tap: .cghidEventTap)
         }
@@ -694,8 +695,9 @@ final class MouseModeController {
 
     private func postClick(_ button: CGMouseButton, _ downType: CGEventType, _ upType: CGEventType) {
         let current = CGEvent(source: nil)?.location ?? virtualPosition ?? CGPoint(x: 400, y: 400)
-        for type in [downType, upType] {
-            guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: current, mouseButton: button) else { return }
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: current, mouseButton: button),
+              let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: current, mouseButton: button) else { return }
+        for event in [down, up] {
             event.setIntegerValueField(.mouseEventClickState, value: 1)
             event.post(tap: .cghidEventTap)
         }
@@ -790,6 +792,13 @@ final class RemoteVoiceOverlayController {
             }
         }()
         if let duration { hideScheduler.after(duration) { [weak self] in self?.hideImmediately() } }
+    }
+
+    func showNoticeIfIdle(_ message: String, duration: TimeInterval = 1.4) {
+        switch model.state {
+        case .hidden, .notice: present(.notice(message), autoHide: duration)
+        default: break
+        }
     }
 
     func showPreparing() {
@@ -2985,9 +2994,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusBarIcon()
         BridgeLogger.shared.log("模式切换: \(viewModel.isMouseMode ? "鼠标模式（飞鼠）" : "普通按键模式")")
         if showHUD && !dictationBusy {
-            voiceOverlay.present(.notice(viewModel.isMouseMode
+            voiceOverlay.showNoticeIfIdle(viewModel.isMouseMode
                 ? "🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键）"
-                : "⌨️ 已切回普通按键模式"), autoHide: 1.4)
+                : "⌨️ 已切回普通按键模式")
         }
         refreshStatusUI()
     }

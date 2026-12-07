@@ -254,9 +254,11 @@ final class DictationPipeline {
                 } else {
                     seg.quietEnergy = seg.quietFrames == 0 ? energy : 0.9 * seg.quietEnergy + 0.1 * energy
                     seg.quietFrames += 1
+                    // 长句在明显停顿中间定稿，切点两侧都保留尾音和下一句的起音。
                     let minimumSeconds = part == 0 ? 14 : 9, pauseFrames = 40
                     if !closing, seg.quietFrames == pauseFrames, seg.lastSpeechEnd >= minimumSeconds * 16_000 {
                         let cut = seg.lastSpeechEnd + (pauseFrames / 2) * frame
+                        // 保留原来的 24 秒切点，提前定稿不能让长录音在松键时剩下更多待识别音频。
                         if cut <= hardLimit - 6 * 16_000 { hardLimit -= cut; return cut }
                     }
                 }
