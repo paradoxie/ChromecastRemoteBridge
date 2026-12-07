@@ -195,7 +195,9 @@ struct DictationTarget {
         if current.bool(kAXIsEditableAttribute) == true || [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(current.string(kAXRoleAttribute)) {
             return current
         }
-        // 只核对当前响应者及其可编辑祖先，由系统决定粘贴位置。
+        // 旧版曾尝试替用户选中输入框：
+        // Codex 有时把焦点留在页面本身。只接管当前页面唯一可见且明确为空的编辑器。
+        // 现在只核对当前响应者及其可编辑祖先，由系统决定粘贴位置。
         guard let parent = current.element(kAXEditableAncestorAttribute), Self.allowsPaste(in: parent) else { return nil }
         return parent
     }

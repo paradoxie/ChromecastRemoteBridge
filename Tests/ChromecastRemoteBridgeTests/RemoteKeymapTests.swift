@@ -4,6 +4,25 @@ import XCTest
 @testable import ChromecastRemoteBridge
 
 final class RemoteKeymapTests: XCTestCase {
+    @MainActor func testDoubleModifiersStayOrderedWhenMainQueueIsBusy() {
+        let finished = expectation(description: "两组双击均已松开")
+        var keys: [Int64] = [], pressed: [Bool] = []
+        func capture(_ event: CGEvent) {
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(event.type, .flagsChanged)
+            keys.append(event.getIntegerValueField(.keyboardEventKeycode))
+            pressed.append(!event.flags.intersection([.maskCommand, .maskShift]).isEmpty)
+            if keys.count == 8 { finished.fulfill() }
+        }
+        SystemEventPoster.postDoubleModifier("command", post: capture)
+        SystemEventPoster.postDoubleModifier("command", isRepeat: true, post: capture)
+        SystemEventPoster.postDoubleModifier("shift", post: capture)
+        Thread.sleep(forTimeInterval: 0.2)
+        wait(for: [finished], timeout: 3)
+        XCTAssertEqual(keys, [55, 55, 55, 55, 56, 56, 56, 56])
+        XCTAssertEqual(pressed, [true, false, true, false, true, false, true, false])
+    }
+
     func testAllRemoteKeysHaveTheirOriginalDefaultAction() throws {
         let keys = KeymapStore.sections.flatMap(\.keys)
         XCTAssertEqual(keys.map(\.code), ["0x0042", "0x0043", "0x0044", "0x0045", "0x0041", "0x0224", "0x0223",

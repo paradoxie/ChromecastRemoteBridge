@@ -120,6 +120,12 @@ chmod +x scripts/build_and_install.sh
 
 生成 Developer ID 签名和 Apple 公证的 DMG 可运行 `./scripts/build_and_install.sh --notarize`。本机配置 `.release-local/signing.env` 保存证书名称、签名钥匙串路径和公证配置名称，分别使用 `RELEASE_SIGN_IDENTITY`、`RELEASE_SIGN_KEYCHAIN`、`RELEASE_NOTARY_PROFILE`。签名包和公证回执均放在该 Git 忽略目录内。
 
+运行 `swift test` 可执行应用回归测试。在 Apple 芯片 Mac 上下载准确模型后，可用合成普通话验证 1.7B 的 GPU 听写、常用词和流式文字回调。
+
+```bash
+bash scripts/build_qwen_runtime.sh --test-model "$HOME/Library/Application Support/ChromecastRemoteBridge/Models/Qwen3-ASR-1.7B-4bit-78a389c"
+```
+
 > 也可以直接用 Xcode 打开目录中的 `Package.swift` 进行调试与二次开发。
 
 ---

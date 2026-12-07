@@ -396,6 +396,7 @@ enum DictationDelivery: Equatable {
 }
 
 enum SystemEventPoster {
+    @MainActor private static var doubleModifierQueue: [@MainActor () async -> Void] = []
     private static let mediaKeyCodes: [String: Int32] = [
         "volume_up": 0,    // NX_KEYTYPE_SOUND_UP
         "volume_down": 1,  // NX_KEYTYPE_SOUND_DOWN
@@ -413,14 +414,14 @@ enum SystemEventPoster {
         return AXIsProcessTrusted() && CGPreflightPostEventAccess()
     }
 
-    @discardableResult static func perform(_ mapping: KeyMapping) -> Bool {
+    @discardableResult static func perform(_ mapping: KeyMapping, isRepeat: Bool = false) -> Bool {
         switch mapping.type.lowercased() {
         case "key":
             guard let keyCode = mapping.keyCode else { return false }
             postKey(keyCode: keyCode, modifierNames: mapping.modifiers ?? [])
         case "double_modifier":
             guard let modName = mapping.modifiers?.first, KeymapStore.modifier(named: modName) != nil else { return false }
-            postDoubleModifier(modName)
+            DispatchQueue.main.async { postDoubleModifier(modName, isRepeat: isRepeat) }
         case "media":
             guard let mediaName = mapping.mediaKey?.lowercased(),
                   let keyType = mediaKeyCodes[mediaName] else { return false }
@@ -616,8 +617,9 @@ enum SystemEventPoster {
         }
     }
 
-    private static func postDoubleModifier(_ modifierName: String) {
-        guard let spec = KeymapStore.modifier(named: modifierName) else { return }
+    @MainActor static func postDoubleModifier(_ modifierName: String, isRepeat: Bool = false,
+                                              post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+        guard !isRepeat || doubleModifierQueue.isEmpty, let spec = KeymapStore.modifier(named: modifierName) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
         func makeEvent(_ down: Bool) -> CGEvent? {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: down) else { return nil }
@@ -625,11 +627,21 @@ enum SystemEventPoster {
             event.flags = CGEventFlags(rawValue: down ? UInt64(spec.flag.rawValue) | spec.deviceBits | 0x100 : 0x100)
             return event
         }
-        for delay in [0.0, 0.14] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+        doubleModifierQueue.append {
+            for tap in 0..<2 {
                 guard let down = makeEvent(true), let up = makeEvent(false) else { return }
-                down.post(tap: .cghidEventTap)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { up.post(tap: .cghidEventTap) }
+                post(down)
+                try? await Task.sleep(for: .milliseconds(30))
+                up.timestamp = DispatchTime.now().uptimeNanoseconds
+                post(up)
+                if tap == 0 { try? await Task.sleep(for: .milliseconds(110)) }
+            }
+        }
+        guard doubleModifierQueue.count == 1 else { return }
+        Task { @MainActor in
+            while let next = doubleModifierQueue.first {
+                await next()
+                doubleModifierQueue.removeFirst()
             }
         }
     }
@@ -671,6 +683,7 @@ final class MouseModeController {
         stopMoving()
         direction = CGPoint(x: dx, y: dy)
         virtualPosition = CGEvent(source: nil)?.location ?? CGPoint(x: 400, y: 400)
+        // 短按立即微移 16pt，方便精确点按图标/按钮
         moveCursor(deltaX: dx * 16, deltaY: dy * 16)
         moveStartedAt = Date(timeIntervalSinceNow: 0.15)
         scheduler.repeating(1.0 / 60.0, delay: 0.15) { [weak self] in
@@ -766,6 +779,8 @@ final class RemoteVoiceOverlayModel: ObservableObject {
     var onCopyCandidate: (() -> Void)?
     var onReplace: (() -> Void)?
 }
+
+// MARK: - Voice Recognition Floating Overlay (RemoteHub Style)
 
 final class RemoteVoiceOverlayController {
     let model = RemoteVoiceOverlayModel()
@@ -2293,7 +2308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var accessibilityMenuItem = menuItem("授予辅助功能权限...", #selector(requestAccessibility), icon: "lock.shield")
     private lazy var launchAtLoginMenuItem = menuItem("开机自动启动", #selector(toggleLaunchAtLogin), icon: "sunrise")
 
-    private let viewModel = BridgeViewModel()
+    private let viewModel: BridgeViewModel
     private lazy var settingsWindow: NSWindow = {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 730),
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
@@ -2305,10 +2320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return window
     }()
     private let mouseController = MouseModeController()
-    private let voiceOverlay = RemoteVoiceOverlayController()
+    private let voiceOverlay: RemoteVoiceOverlayController
 
     private var lastTrustedState: Bool?
-    private let keyMonitor = RemoteKeyMonitor()
+    private let keyMonitor: RemoteKeyMonitor
     private let voiceMonitor = VoiceButtonMonitor()
     private let dictationManager = RemoteVoiceDictationManager()
     private lazy var dictation = DictationPipeline(decode: dictationManager.recognize)
@@ -2351,6 +2366,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let duplicateLaunch = Notification.Name("com.marzer.chromecast-remote-bridge.duplicateLaunch")
     private var forwardingLock: FileHandle?
+
+    init(viewModel: BridgeViewModel = BridgeViewModel(), keyMonitor: RemoteKeyMonitor = RemoteKeyMonitor(),
+         voiceOverlay: RemoteVoiceOverlayController = RemoteVoiceOverlayController()) {
+        self.viewModel = viewModel
+        self.keyMonitor = keyMonitor
+        self.voiceOverlay = voiceOverlay
+        super.init()
+        keyMonitor.onUsageReceived = { [weak self] in self?.handleHIDUsage($0, isRepeat: $1) }
+        keyMonitor.onUsageReleased = { [weak self] in self?.handleHIDUsageRelease($0) }
+    }
 
     @objc private func duplicateDidLaunch(_ notification: Notification) {
         if !dictationBusy && voiceOverlay.model.state == .hidden { voiceOverlay.present(.notice("遥控器控制已在运行")) }
@@ -2458,8 +2483,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.voiceMonitor.refreshDevices()
             self.refreshStatusUI()
         }
-        keyMonitor.onUsageReceived = { [weak self] in self?.handleHIDUsage($0, isRepeat: $1) }
-        keyMonitor.onUsageReleased = { [weak self] in self?.handleHIDUsageRelease($0) }
         voiceMonitor.onConnectionChanged = { [weak self] ready in
             guard let self else { return }
             self.viewModel.voiceConnected = ready
@@ -2559,6 +2582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                          log: isRepeat ? nil : "收到未知按键 \(codeKey)，跳过")
             return
         }
+        // 任何时候按下绑定为「切换鼠标模式」的按键
         if mapping.type.lowercased() == "mode_toggle" {
             if isRepeat { return }
             guard viewModel.isForwardingEnabled else {
@@ -2568,8 +2592,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recordSignal("\(mapping.label) (\(codeKey)) → \(viewModel.isMouseMode ? "已进入鼠标模式" : "已切回普通模式")")
             return
         }
+        // 鼠标模式下接管方向键、OK、返回键
         if viewModel.isMouseMode, let action = mouseController.action(for: usage) {
-            if !isRepeat { forward(mapping, code: codeKey, isRepeat: false, mouseAction: action) }
+            if isRepeat { return } // 60fps 平滑移指针由 MouseModeController 自行驱动
+            forward(mapping, code: codeKey, isRepeat: false, mouseAction: action)
         } else {
             forward(mapping, code: codeKey, isRepeat: isRepeat)
         }
@@ -2607,7 +2633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else if mouseAction == nil && mapping.type.lowercased() == "none" { outcome = "不响应" }
         else if !SystemEventPoster.isAccessibilityTrusted(prompt: false) { outcome = "跳过：辅助功能未授权" }
         else if let mouseAction { mouseAction.perform(); outcome = mouseAction.label }
-        else { outcome = SystemEventPoster.perform(mapping) ? "已转发" : "按键配置无效" }
+        else { outcome = SystemEventPoster.perform(mapping, isRepeat: isRepeat) ? "已转发" : "按键配置无效" }
         let source = mouseAction != nil ? "鼠标模式 \(code)" : (code == "voice" ? "收到语音键" : "收到按键 \(code) (\(mapping.label))")
         recordSignal("\(name) → \(outcome)", log: isRepeat ? nil : "\(source) -> \(outcome)")
     }
@@ -2987,6 +3013,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func copyDictation(_ text: String) -> Bool {
         DictationPasteboard.copy(text, to: .general)
     }
+
+    // MARK: - Mode Switch HUD Overlay
 
     private func toggleMouseMode(showHUD: Bool) {
         viewModel.isMouseMode.toggle()

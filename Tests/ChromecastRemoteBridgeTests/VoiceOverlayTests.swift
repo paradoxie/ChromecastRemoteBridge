@@ -1,9 +1,32 @@
 import AppKit
+import IOKit
 import SwiftUI
 import XCTest
 @testable import ChromecastRemoteBridge
 
 final class VoiceOverlayTests: XCTestCase {
+    @MainActor private func accessibleContent(of panel: NSPanel) throws -> NSHostingView<AnyView> {
+        let content = try XCTUnwrap(panel.contentView as? NSHostingView<AnyView>)
+        content.rootView = AnyView(content.rootView.environment(\.accessibilityEnabled, true))
+        content.layoutSubtreeIfNeeded()
+        return content
+    }
+
+    @MainActor private func press(_ title: String, in content: NSHostingView<AnyView>) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            for item in content.accessibilityChildren() ?? [] {
+                let node = item as AnyObject
+                if node.accessibilityRole?() == .button, node.accessibilityLabel?() == title || node.accessibilityTitle?() == title {
+                    XCTAssertEqual(node.accessibilityPerformPress?(), true)
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < deadline
+        XCTFail("缺少可操作的按钮 " + title)
+    }
+
     @MainActor func testMissingModelOffersAClickableDownloadWithoutTakingFocus() async throws {
         let app = NSApplication.shared
         let existing = Set(app.windows.map(ObjectIdentifier.init))
@@ -21,30 +44,14 @@ final class VoiceOverlayTests: XCTestCase {
         XCTAssertFalse(panel.ignoresMouseEvents)
         XCTAssertFalse(panel.canBecomeKey)
         XCTAssertFalse(panel.isKeyWindow)
-        let content = try XCTUnwrap(panel.contentView as? NSHostingView<AnyView>)
-        content.rootView = AnyView(content.rootView.environment(\.accessibilityEnabled, true))
-        content.layoutSubtreeIfNeeded()
-        func press(_ title: String) async throws {
-            let deadline = ContinuousClock.now + .seconds(2)
-            repeat {
-                for item in content.accessibilityChildren() ?? [] {
-                    let node = item as AnyObject
-                    if node.accessibilityRole?() == .button, node.accessibilityLabel?() == title || node.accessibilityTitle?() == title {
-                        XCTAssertEqual(node.accessibilityPerformPress?(), true)
-                        return
-                    }
-                }
-                try await Task.sleep(for: .milliseconds(20))
-            } while ContinuousClock.now < deadline
-            XCTFail("缺少可操作的按钮 " + title)
-        }
+        let content = try accessibleContent(of: panel)
         guard case .modelOffer(_, let model, 3, true) = overlay.model.state else { return XCTFail("应显示模型下载入口和部分结果") }
-        try await press("下载本地模型")
+        try await press("下载本地模型", in: content)
         XCTAssertEqual(chosen, model)
-        try await press("复制预览")
+        try await press("复制预览", in: content)
         XCTAssertEqual(copied, 3)
         XCTAssertEqual(overlay.model.state, .modelOffer(message: "系统听写未开启", model: model, recoveredTurn: nil, containsPreview: false))
-        try await press("关闭")
+        try await press("关闭", in: content)
         XCTAssertFalse(panel.isVisible)
         overlay.showSpeechFailure("未识别到语音", hint: .none, hasRuntime: true)
         XCTAssertEqual(overlay.model.state, .failed("未识别到语音"))
@@ -110,6 +117,36 @@ final class VoiceOverlayTests: XCTestCase {
         overlay.updateTranscript("已取消的一句", stablePrefix: "")
         XCTAssertEqual(overlay.model.state, .hidden)
         XCTAssertTrue(overlay.model.transcript.isEmpty)
+    }
+
+    @MainActor func testUnpairedRemotePressPreservesClickableCaretRecovery() async throws {
+        let app = NSApplication.shared
+        let existing = Set(app.windows.map(ObjectIdentifier.init))
+        let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -94_000, y: 0, width: 1000, height: 800) })
+        defer { overlay.hideImmediately() }
+        let keys = RemoteKeyMonitor(), settings = BridgeViewModel()
+        settings.keymap["0x019E"] = KeymapStore.defaultMappings["voice"]
+        let delegate = AppDelegate(viewModel: settings, keyMonitor: keys, voiceOverlay: overlay)
+        defer { withExtendedLifetime(delegate) {} }
+        keys.deviceAdded(1, result: kIOReturnSuccess, identity: "first")
+        keys.deviceAdded(2, result: kIOReturnSuccess, identity: "second")
+        func pressDictation(from device: UInt) {
+            keys.receive(Data([0x9E, 0x01]), reportID: 2, from: device)
+            keys.receive(Data([0, 0]), reportID: 2, from: device)
+        }
+        pressDictation(from: 1)
+        XCTAssertEqual(overlay.model.state, .notice("请在设置中关联当前语音遥控器的按键"))
+        var chosen: Int?
+        overlay.model.onChooseCaret = { chosen = $0 }
+        overlay.showRecovery(turn: 7, reason: .chooseCaret, canRetry: true)
+        pressDictation(from: 2)
+        XCTAssertEqual(overlay.model.state, .recoverable(turn: 7, reason: .chooseCaret))
+        let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { !existing.contains(ObjectIdentifier($0)) })
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        try await press("在此输入", in: accessibleContent(of: panel))
+        XCTAssertEqual(chosen, 7)
     }
 
     @MainActor func testIdleNoticeDoesNotOverwriteActiveOrRecoverableOverlay() {

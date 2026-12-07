@@ -2,8 +2,19 @@
 set -euo pipefail
 export LC_ALL=C
 
-app="$1"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+native_build="$(mktemp -d -t qwen-dictation)"
+trap 'rm -rf "$native_build"' EXIT
+model=
+if [[ ${1:-} == --test-model && $# == 2 ]]; then
+    model="$(cd "$2" && pwd)"
+    app="$native_build/Probe.app"
+elif [[ $# == 1 && $1 != --test-model ]]; then
+    app="$1"
+else
+    echo "Usage: $0 APP_PATH | --test-model MODEL_DIR" >&2
+    exit 2
+fi
 rev=924694251d9e0f18e5d86bbd06aa3ab5f870002d
 base="https://raw.githubusercontent.com/antirez/qwen-asr/$rev"
 cache="$root/.build/qwen-native/$rev"
@@ -30,8 +41,6 @@ if ! echo "$license_sha  model-LICENSE" | shasum -a 256 -c --status 2>/dev/null;
     echo "$license_sha  $license_temp" | shasum -a 256 -c --status
     mv "$license_temp" model-LICENSE
 fi
-native_build="$(mktemp -d -t qwen-dictation)"
-trap 'rm -rf "$native_build"' EXIT
 cp "${sources[@]}" "${headers[@]}" "$native_build/"
 cd "$native_build"
 patch -s -F 0 -p1 < "$root/Native/qwen-asr.patch"
@@ -75,3 +84,14 @@ xcrun clang++ -std=c++17 -O3 -target arm64-apple-macosx14.0 -I"$sdk/include" "$r
     -o "$app/Contents/Frameworks/libDictationGPU.dylib"
 cp "$cache/LICENSE" "$app/Contents/Resources/Licenses/qwen-asr-MIT.txt"
 cp "$cache/model-LICENSE" "$app/Contents/Resources/Licenses/Qwen3-ASR-Apache-2.0.txt"
+
+if [[ -n "$model" ]]; then
+    frameworks="$app/Contents/Frameworks"
+    xcrun clang -O2 "$root/Tests/Native/QwenMemoryTests.c" -o memory-tests
+    ./memory-tests "$frameworks/libQwenASR.dylib"
+    xcrun clang -O2 -I. -I"$root/Native" "$root/Tests/Native/QwenStreamingTests.c" \
+        -L"$frameworks" -lQwenASR -Wl,-rpath,"$frameworks" -o streaming-tests
+    /usr/bin/say -v Tingting -o phrase.aiff '我们明天下午三点开会，请带上今天的会议纪要。'
+    /usr/bin/afconvert -f WAVE -d LEI16@16000 -c 1 phrase.aiff phrase.wav
+    ./streaming-tests "$model" phrase.wav < phrase.wav
+fi
