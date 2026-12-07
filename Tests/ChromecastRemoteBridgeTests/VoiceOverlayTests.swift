@@ -1,13 +1,63 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import ChromecastRemoteBridge
 
 final class VoiceOverlayTests: XCTestCase {
+    @MainActor func testMissingModelOffersAClickableDownloadWithoutTakingFocus() async throws {
+        let app = NSApplication.shared
+        let existing = Set(app.windows.map(ObjectIdentifier.init))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = QwenModelStore(transfer: QwenModelDownload(directory: root))
+        let overlay = RemoteVoiceOverlayController(modelStore: { _ in store }, visibleFrame: { NSRect(x: -93_000, y: 0, width: 1280, height: 800) })
+        defer { overlay.hideImmediately() }
+        var chosen: QwenModel?, copied: Int?
+        overlay.model.onModelDownload = { chosen = $0 }
+        overlay.model.onCopy = { copied = $0; overlay.dismissUnconfirmed() }
+        overlay.model.onKeep = { overlay.hideImmediately() }
+        overlay.showSpeechFailure("系统听写未开启", hint: .setupRequired, recoveredTurn: 3, containsPreview: true, hasRuntime: true)
+        let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { !existing.contains(ObjectIdentifier($0)) })
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.isKeyWindow)
+        let content = try XCTUnwrap(panel.contentView as? NSHostingView<AnyView>)
+        content.rootView = AnyView(content.rootView.environment(\.accessibilityEnabled, true))
+        content.layoutSubtreeIfNeeded()
+        func press(_ title: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            repeat {
+                for item in content.accessibilityChildren() ?? [] {
+                    let node = item as AnyObject
+                    if node.accessibilityRole?() == .button, node.accessibilityLabel?() == title || node.accessibilityTitle?() == title {
+                        XCTAssertEqual(node.accessibilityPerformPress?(), true)
+                        return
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            } while ContinuousClock.now < deadline
+            XCTFail("缺少可操作的按钮 " + title)
+        }
+        guard case .modelOffer(_, let model, 3, true) = overlay.model.state else { return XCTFail("应显示模型下载入口和部分结果") }
+        try await press("下载本地模型")
+        XCTAssertEqual(chosen, model)
+        try await press("复制预览")
+        XCTAssertEqual(copied, 3)
+        XCTAssertEqual(overlay.model.state, .modelOffer(message: "系统听写未开启", model: model, recoveredTurn: nil, containsPreview: false))
+        try await press("关闭")
+        XCTAssertFalse(panel.isVisible)
+        overlay.showSpeechFailure("未识别到语音", hint: .none, hasRuntime: true)
+        XCTAssertEqual(overlay.model.state, .failed("未识别到语音"))
+        overlay.showSpeechFailure("系统听写未开启", hint: .setupRequired, recoveredTurn: 3, containsPreview: true, hasRuntime: false)
+        XCTAssertEqual(overlay.model.state, .recoverable(turn: 3, reason: .preview))
+        XCTAssertFalse(store.active)
+    }
+
     @MainActor func testIndicatorStaysVisibleFromPreparationThroughDeliveryWithoutTakingFocus() throws {
         let app = NSApplication.shared
         let existing = Set(app.windows.map(ObjectIdentifier.init))
         var screen = NSRect(x: -90_000, y: 0, width: 1280, height: 800)
-        let overlay = RemoteVoiceOverlayController { screen }
+        let overlay = RemoteVoiceOverlayController(visibleFrame: { screen })
         defer { overlay.hideImmediately() }
         overlay.showPreparing()
         let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { !existing.contains(ObjectIdentifier($0)) })
@@ -44,7 +94,7 @@ final class VoiceOverlayTests: XCTestCase {
 
     @MainActor func testShortUtteranceAndNewRecordingDoNotLoseTheirIndicator() async throws {
         _ = NSApplication.shared
-        let overlay = RemoteVoiceOverlayController { NSRect(x: -95_000, y: 0, width: 1000, height: 800) }
+        let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -95_000, y: 0, width: 1000, height: 800) })
         defer { overlay.hideImmediately() }
         overlay.showRecording()
         overlay.showFinalizing()

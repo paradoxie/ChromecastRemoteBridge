@@ -8,6 +8,7 @@ private struct DownloadReply {
     var body = Data()
     var hold = false
     var error: URLError.Code?
+    var systemError: POSIXErrorCode?
 }
 
 private final class ModelURLProtocol: URLProtocol {
@@ -22,6 +23,7 @@ private final class ModelURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL)); return
         }
         let reply = route(request)
+        if let error = reply.systemError { client?.urlProtocol(self, didFailWithError: POSIXError(error)); return }
         if let error = reply.error, reply.body.isEmpty {
             client?.urlProtocol(self, didFailWithError: URLError(error)); return
         }
@@ -93,6 +95,33 @@ private final class ModelFixture {
 }
 
 @MainActor final class ModelDownloadTests: XCTestCase {
+    func testDictationOfferResumesTheExistingModelOnceAndDisappearsWhenReady() async throws {
+        let fast = ModelFixture(), accurate = ModelFixture()
+        defer { fast.clean(); accurate.clean() }
+        let a = QwenModelStore(transfer: accurate.worker), f = QwenModelStore(transfer: fast.worker)
+        func suggested() -> QwenModel? {
+            QwenModelStore.suggestedDownload(preferred: .accurate) { $0 == .accurate ? a : f }
+        }
+        XCTAssertEqual(suggested(), .accurate)
+        XCTAssertEqual(a.dictationActionTitle, "下载本地模型")
+        try fast.seed(fast.weight.prefix(120))
+        XCTAssertEqual(suggested(), .fast)
+        XCTAssertEqual(f.dictationActionTitle, "继续下载")
+        XCTAssertTrue(fast.requests.isEmpty)
+        XCTAssertTrue(accurate.requests.isEmpty)
+        f.downloadForDictation()
+        XCTAssertEqual(suggested(), .fast)
+        XCTAssertEqual(f.dictationActionTitle, "查看下载进度")
+        f.downloadForDictation()
+        try await until { !f.active }
+        try fast.assertInstalled()
+        XCTAssertNil(suggested())
+        f.downloadForDictation()
+        XCTAssertFalse(f.active)
+        XCTAssertEqual(fast.requests.map { $0.2 }, ["bytes=120-"])
+        XCTAssertTrue(accurate.requests.isEmpty)
+    }
+
     func testPreferredModelFallsBackDuringDownloadAndRepair() throws {
         let fast = ModelFixture(), accurate = ModelFixture()
         defer { fast.clean(); accurate.clean() }
@@ -234,6 +263,33 @@ private final class ModelFixture {
         XCTAssertEqual(f.requests.map { $0.2 }, ["bytes=100-", "bytes=100-", "bytes=200-"])
     }
 
+    func testTransientFailuresKeepTheirResumeIntentAndEventuallyResume() async throws {
+        XCTAssertFalse(QwenModelDownload.isDiskError(POSIXError(.ETIMEDOUT)))
+        XCTAssertTrue(QwenModelDownload.isDiskError(POSIXError(.ENOSPC)))
+        let f = ModelFixture(); defer { f.clean() }
+        f.worker.sources = [f.worker.sources[0]]
+        f.route(0) { request in f.requests.count <= 3 ? DownloadReply(error: .networkConnectionLost) : f.valid(request) }
+        let store = QwenModelStore(transfer: f.worker)
+        store.install()
+        try await until({ f.requests.count >= 3 }, timeout: .seconds(14))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.worker.automatic.path))
+        try await until({ !store.active }, timeout: .seconds(12))
+        try f.assertInstalled()
+        try FileManager.default.removeItem(at: f.worker.directory.appendingPathComponent("config.json"))
+        XCTAssertFalse(store.installed)
+    }
+
+    func testPOSIXTimeoutReachesTheAlternateDownloadSource() async throws {
+        let f = ModelFixture()
+        defer { f.clean() }
+        f.route(0) { _ in DownloadReply(systemError: .ETIMEDOUT) }
+        let store = QwenModelStore(transfer: f.worker)
+        store.install()
+        try await until { !store.active }
+        XCTAssertTrue(f.requests.contains { $0.0 == 1 })
+        try f.assertInstalled()
+    }
+
     func testRateLimitedPrimarySwitchesImmediatelyAndPublishesOnlyValidatedFiles() async throws {
         let f = ModelFixture(); defer { f.clean() }
         try f.seed(f.weight.prefix(4000))
@@ -286,6 +342,28 @@ private final class ModelFixture {
         XCTAssertEqual(f.requests.count, before)
     }
 
+    func testTwoModelsRecheckSharedDiskSpaceBeforeStartingTheSecondTransfer() async throws {
+        let first = ModelFixture(), second = ModelFixture()
+        defer { first.clean(); second.clean() }
+        first.route(0) { _ in DownloadReply(hold: true) }
+        let a = QwenModelStore(transfer: first.worker)
+        var next = QwenModelDownload(directory: first.root.appendingPathComponent("Other"),
+                                     files: second.worker.files, sources: second.worker.sources)
+        next.configuration = second.worker.configuration
+        next.freeSpace = { _ in 0 }
+        let b = QwenModelStore(transfer: next)
+        a.install()
+        try await until { !first.requests.isEmpty }
+        b.install()
+        try await until { b.phase == .waiting("等待前一个模型下载完成") }
+        XCTAssertTrue(second.requests.isEmpty)
+        a.pause()
+        try await until { !a.active && !b.active }
+        guard case .failed(let reason) = b.phase else { return XCTFail("磁盘空间不足应单独报告") }
+        XCTAssertTrue(reason.contains("空间不足"))
+        XCTAssertTrue(second.requests.isEmpty)
+    }
+
     func testConcurrentInstanceCannotClearAnActiveDownload() async throws {
         let f = ModelFixture(); defer { f.clean() }
         try f.seed(f.weight.prefix(2048))
@@ -300,5 +378,64 @@ private final class ModelFixture {
         XCTAssertEqual(f.worker.saved, f.config.count + 2048)
         active.pause()
         try await until { active.phase == .paused }
+    }
+
+    func testRestartAfterPublishingRepairDoesNotReinstallTheOldRepairMarker() async throws {
+        let f = ModelFixture(); defer { f.clean() }
+        try FileManager.default.createDirectory(at: f.worker.directory, withIntermediateDirectories: true)
+        try f.config.write(to: f.worker.directory.appendingPathComponent("config.json"))
+        try f.weight.write(to: f.worker.directory.appendingPathComponent("model.safetensors"))
+        // 进程可能在交换新旧目录之后、清理旧模型之前退出。
+        try f.seed(Data(repeating: 0, count: f.weight.count), automatic: true)
+        try Data().write(to: f.worker.payload.appendingPathComponent(QwenModelStore.repairMarker))
+        try Data([1]).write(to: f.worker.payload.appendingPathComponent("old.tmp"))
+
+        let store = QwenModelStore(transfer: f.worker)
+        try await until { !store.active }
+        try f.assertInstalled()
+        XCTAssertTrue(store.installed)
+        XCTAssertFalse(store.needsRepair)
+        XCTAssertTrue(f.requests.isEmpty)
+        let published = try FileManager.default.contentsOfDirectory(atPath: f.worker.directory.path)
+        XCTAssertEqual(Set(published), Set(f.worker.files.map(\.name)))
+    }
+
+    func testVerificationReusesUnchangedFilesAndDetectsSameSizeChangesAndReplacements() throws {
+        let f = ModelFixture(); defer { f.clean() }
+        try f.seed(f.weight)
+        var verified = QwenVerifiedFiles(), reads: [String] = []
+        func verify() throws {
+            try verified.verify(f.worker.files, in: f.worker.payload) { url in
+                reads.append(url.lastPathComponent)
+                return try QwenModelStore.digest(url)
+            }
+        }
+        try verify()
+        try verify()
+        XCTAssertEqual(reads, f.worker.files.map(\.name))
+        let file = f.worker.payload.appendingPathComponent("model.safetensors")
+        let date = try XCTUnwrap(file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try Data(repeating: 42, count: f.weight.count).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try verify()) { guard case TransferError.integrity = $0 else { return XCTFail() } }
+        try f.weight.write(to: file, options: .atomic)
+        try verify()
+        try verify()
+        XCTAssertEqual(reads.filter { $0 == "model.safetensors" }.count, 3)
+    }
+
+    func testTemporaryReadFailureOrFileChangedDuringHashCanRetry() throws {
+        let f = ModelFixture(); defer { f.clean() }
+        try f.seed(f.weight)
+        var verified = QwenVerifiedFiles()
+        XCTAssertThrowsError(try verified.verify(f.worker.files, in: f.worker.payload) { _ in throw POSIXError(.EIO) }) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .EIO)
+        }
+        XCTAssertThrowsError(try verified.verify(f.worker.files, in: f.worker.payload) { url in
+            let data = try Data(contentsOf: url)
+            try data.write(to: url, options: .atomic)
+            return "stale"
+        }) { XCTAssertEqual(($0 as? CocoaError)?.code, .fileReadUnknown) }
+        try verified.verify(f.worker.files, in: f.worker.payload)
     }
 }

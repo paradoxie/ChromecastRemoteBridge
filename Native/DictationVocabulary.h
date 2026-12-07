@@ -1,5 +1,5 @@
 /* Included in the pinned CPU decoder, where the normalized output state is available. */
-static void tok_embed_bf16_to_f32(float *dst, const uint16_t *weights, int token, int width);
+static void tok_embed_bf16_to_f32(float *dst, const qwen_decoder_t *decoder, int token, int width);
 enum { dictation_max_words = 32, dictation_max_forms = 2 * dictation_max_words };
 
 struct dictation_form {
@@ -22,6 +22,8 @@ static qwen_tokenizer_t *dictation_tokenizer(qwen_ctx_t *ctx) {
 }
 
 static float dictation_token_score(const qwen_ctx_t *ctx, int token) {
+    if (ctx->decoder.dictation_gpu)
+        return bridge_gpu_library()->scores(ctx->decoder.dictation_gpu)[token];
     int width = ctx->config.dec_hidden;
     const uint16_t *row = ctx->decoder.tok_embeddings_bf16 + (size_t)token * width;
     float score = 0;
@@ -36,6 +38,12 @@ static float dictation_token_score(const qwen_ctx_t *ctx, int token) {
 
 static int dictation_in_top_five(const qwen_ctx_t *ctx, int token) {
     int size = ctx->config.vocab_size;
+    if (ctx->decoder.dictation_gpu) {
+        const float *logits = bridge_gpu_library()->scores(ctx->decoder.dictation_gpu);
+        int higher = 0;
+        for (int i = 0; i < size && higher < 5; i++) higher += logits[i] > logits[token];
+        return higher < 5;
+    }
     float *scores = malloc((size_t)size * sizeof(float));
     if (!scores) return 0;
     qwen_linear_nobias_bf16(scores, ctx->dec_x, ctx->decoder.tok_embeddings_bf16, 1, ctx->config.dec_hidden, size);
@@ -83,7 +91,7 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
     int saved_length = ctx->kv_cache_len;
     int next = chosen, complete = 0, pending = 1;
     for (int step = 0; step < 4 && pending && !complete; step++) {
-        tok_embed_bf16_to_f32(embedding, ctx->decoder.tok_embeddings_bf16, next, ctx->config.dec_hidden);
+        tok_embed_bf16_to_f32(embedding, &ctx->decoder, next, ctx->config.dec_hidden);
         next = qwen_decoder_forward(ctx, embedding);
         pending = 0;
         for (int i = 0; i < ctx->dictation_words->count; i++) {

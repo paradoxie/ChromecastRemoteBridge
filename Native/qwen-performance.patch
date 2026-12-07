@@ -1,0 +1,363 @@
+--- a/qwen_asr.h
++++ b/qwen_asr.h
+@@ -12,6 +12,7 @@
+ #include <stdio.h>
+ #include <pthread.h>
+ #include "qwen_asr_tokenizer.h"
++#include "DictationGPU.h"
+ 
+ /* ========================================================================
+  * Constants
+@@ -156,6 +157,8 @@
+ typedef struct {
+     /* Token embeddings (tied with lm_head) */
+     uint16_t *tok_embeddings_bf16; /* [vocab_size, hidden] */
++    void *dictation_gpu;
++    int dictation_gpu_failed;
+ 
+     /* Transformer layers */
+     qwen_dec_layer_t layers[QWEN_MAX_DEC_LAYERS];
+@@ -205,6 +208,9 @@
+     float *pref_gate, *pref_gate_up;
+     int pref_seq_cap;
+     size_t pref_bytes;
++    float *dictation_conv_chunks[24];
++    int dictation_draft[24], dictation_draft_count;
++    uint64_t dictation_audio_prefix;
+ 
+     /* Cached RoPE tables for decoder positions */
+     float *rope_cache_cos, *rope_cache_sin;   /* [pos, head_dim] */
+--- a/qwen_asr.c
++++ b/qwen_asr.c
+@@ -243,7 +243,9 @@
+ 
+     /* Load decoder weights */
+     if (qwen_verbose >= 1) fprintf(stderr, "Loading decoder weights...\n");
+-    if (qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
++    if (ms->num_shards == 1 && ms->shards[0]->compact && ctx->config.dec_hidden == 2048 && bridge_gpu_library())
++        ctx->decoder.dictation_gpu = bridge_gpu_library()->open(model_dir);
++    if (!ctx->decoder.dictation_gpu && qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
+         fprintf(stderr, "qwen_load: failed to load decoder\n");
+         qwen_free(ctx);
+         return NULL;
+@@ -349,6 +351,9 @@
+     free(ctx->rope_inv_freq);
+ 
+     qwen_tokenizer_free(ctx->dictation_tokenizer);
++    if (ctx->decoder.dictation_gpu) bridge_gpu_library()->close(ctx->decoder.dictation_gpu);
++    for (size_t i = 0; i < sizeof(ctx->dictation_conv_chunks) / sizeof(ctx->dictation_conv_chunks[0]); i++)
++        free(ctx->dictation_conv_chunks[i]);
+ 
+     /* Prompt/language options */
+     free(ctx->prompt);
+@@ -392,8 +397,13 @@
+ #define SUFFIX_BASE_LEN 6
+ 
+ /* Convert a single token embedding from bf16 to f32 */
+-static void tok_embed_bf16_to_f32(float *dst, const uint16_t *tok_emb_bf16,
++static void tok_embed_bf16_to_f32(float *dst, const qwen_decoder_t *decoder,
+                                   int token_id, int dim) {
++    if (decoder->dictation_gpu) {
++        bridge_gpu_library()->embedding(decoder->dictation_gpu, dst, token_id);
++        return;
++    }
++    const uint16_t *tok_emb_bf16 = decoder->tok_embeddings_bf16;
+     const uint16_t *src = tok_emb_bf16 + (size_t)token_id * dim;
+     for (int i = 0; i < dim; i++) {
+         uint32_t f32_bits = ((uint32_t)src[i]) << 16;
+@@ -682,7 +692,7 @@
+     int off = 0;
+     for (int i = 0; i < PREFIX_HEAD_LEN; i++) {
+         tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               PROMPT_PREFIX_HEAD[i], dim);
+         off++;
+     }
+@@ -690,7 +700,7 @@
+     /* Embed optional prompt text (system content) */
+     for (int i = 0; i < ctx->n_prompt_tokens; i++) {
+         tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               ctx->prompt_tokens[i], dim);
+         off++;
+     }
+@@ -698,7 +708,7 @@
+     /* Embed prefix tail: <|im_end|>\n<|im_start|>user\n<|audio_start|> */
+     for (int i = 0; i < PREFIX_TAIL_LEN; i++) {
+         tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               PROMPT_PREFIX_TAIL[i], dim);
+         off++;
+     }
+@@ -715,14 +725,14 @@
+     int suffix_off = prefix_len + enc_seq_len;
+     for (int i = 0; i < SUFFIX_BASE_LEN; i++) {
+         tok_embed_bf16_to_f32(input_embeds + (suffix_off + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               PROMPT_SUFFIX_BASE[i], dim);
+     }
+ 
+     /* Optional forced-language suffix: "language X" + <asr_text> */
+     for (int i = 0; i < ctx->n_force_prompt_tokens; i++) {
+         tok_embed_bf16_to_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               ctx->force_prompt_tokens[i], dim);
+     }
+ 
+@@ -732,12 +742,12 @@
+     int past_off = suffix_off + suffix_len;
+     for (int i = 0; i < n_past_tokens; i++) {
+         tok_embed_bf16_to_f32(input_embeds + (past_off + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               past_tokens[i], dim);
+     }
+     if (n_past_tokens > 0) {
+         tok_embed_bf16_to_f32(input_embeds + (past_off + n_past_tokens) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++                              &ctx->decoder,
+                               QWEN_TOKEN_ASR_TEXT, dim);
+     }
+ 
+@@ -745,16 +755,33 @@
+     t0 = get_time_ms();
+     ctx->kv_cache_len = 0; /* Reset KV cache for this segment */
+     int prefill_len = total_seq - 1; /* prefill all but last */
+-    qwen_decoder_prefill(ctx, input_embeds, prefill_len);
+-    if (ctx->kv_cache_len != prefill_len || bridge_preview_cancelled(ctx)) {
+-        free(input_embeds);
+-        free(tmp_embed);
+-        return NULL;
+-    }
++    int predictions[25], verified = 0, token;
++    int batch = ctx->decoder.dictation_gpu && !ctx->dictation_words && !n_past_tokens && !ctx->n_prompt_tokens;
++    if (batch) {
++        int length = ctx->dictation_draft_count;
++        if (bridge_gpu_library()->verify(ctx->decoder.dictation_gpu, input_embeds, total_seq,
++                                         ctx->dictation_draft, length, predictions) < 0) {
++            ctx->decoder.dictation_gpu_failed = 1;
++            free(input_embeds); free(tmp_embed);
++            return NULL;
++        }
++        /* Every proposed token is scored against the current complete audio.
++         * The first disagreement invalidates the entire remaining draft. */
++        while (verified < length && predictions[verified] == ctx->dictation_draft[verified]) verified++;
++        ctx->kv_cache_len = total_seq + verified;
++        token = predictions[0];
++    } else {
++        qwen_decoder_prefill(ctx, input_embeds, prefill_len);
++        if (ctx->kv_cache_len != prefill_len || bridge_preview_cancelled(ctx)) {
++            free(input_embeds);
++            free(tmp_embed);
++            return NULL;
++        }
+ 
+     /* First token from last prefill position */
+-    float *last_embed = input_embeds + (size_t)prefill_len * dim;
+-    int token = qwen_decoder_forward(ctx, last_embed);
++        float *last_embed = input_embeds + (size_t)prefill_len * dim;
++        token = qwen_decoder_forward(ctx, last_embed);
++    }
+     free(input_embeds);
+ 
+     double prefill_ms = get_time_ms() - t0;
+@@ -766,6 +793,7 @@
+     int history[2048];
+     int max_tokens = sizeof(history) / sizeof(*history);
+     int n_generated = 0;
++    int next_draft[24], next_count = 0;
+     /* If language is forced, <asr_text> is already part of prompt suffix. */
+     int past_asr_text = (ctx->n_force_prompt_tokens > 0 || n_past_tokens > 0) ? 1 : 0;
+ 
+@@ -784,12 +812,13 @@
+ 
+         /* Check EOS */
+         if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
++        if (batch && next_count < 24) next_draft[next_count++] = token;
+ 
+         /* Track <asr_text> marker */
+         if (token == QWEN_TOKEN_ASR_TEXT) {
+             past_asr_text = 1;
+         } else if (past_asr_text) {
+-            if (ctx->dictation_words && ctx->dec_x) {
++            if (ctx->dictation_words && (ctx->dec_x || ctx->decoder.dictation_gpu)) {
+                 token = dictation_choose_token(ctx, tokenizer, token, history, n_text_tokens, tmp_embed);
+                 history[n_text_tokens] = token;
+             }
+@@ -811,9 +840,16 @@
+         }
+ 
+         /* Embed and generate next token */
+-        tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
+-        token = qwen_decoder_forward(ctx, tmp_embed);
++        if (n_generated <= verified) token = predictions[n_generated];
++        else {
++            tok_embed_bf16_to_f32(tmp_embed, &ctx->decoder, token, dim);
++            token = qwen_decoder_forward(ctx, tmp_embed);
++        }
+     }
++    if (batch && !ctx->decoder.dictation_gpu_failed) {
++        memcpy(ctx->dictation_draft, next_draft, (size_t)next_count * sizeof(int));
++        ctx->dictation_draft_count = next_count;
++    }
+ 
+     double decode_ms = get_time_ms() - t0;
+     if (qwen_verbose >= 2)
+@@ -895,8 +931,18 @@
+     st->downstream_cb(piece, st->downstream_userdata);
+ }
+ 
+-char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
++static char *dictation_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
+     if (bridge_preview_cancelled(ctx)) return NULL;
++    if (ctx->decoder.dictation_gpu) {
++        uint64_t prefix = 14695981039346656037ULL;
++        for (int i = 0; i < n_samples && i < 6400; i += 17) {
++            uint32_t bits;
++            memcpy(&bits, samples + i, sizeof(bits));
++            prefix = (prefix ^ bits) * 1099511628211ULL;
++        }
++        if (ctx->dictation_audio_prefix != prefix) ctx->dictation_draft_count = 0;
++        ctx->dictation_audio_prefix = prefix;
++    }
+     ctx->perf_total_ms = 0;
+     ctx->perf_text_tokens = 0;
+     ctx->perf_audio_ms = 1000.0 * (double)n_samples / (double)QWEN_SAMPLE_RATE;
+@@ -1113,6 +1159,19 @@
+ }
+ 
+ /* Encode one audio span into encoder tokens. Caller owns out_enc_output. */
++char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
++    if (!ctx || (ctx->decoder.dictation_gpu_failed && !ctx->decoder.dictation_gpu)) return NULL;
++    char *text = dictation_transcribe_audio(ctx, samples, n_samples);
++    if (!ctx->decoder.dictation_gpu_failed) return text;
++    free(text);
++    bridge_gpu_library()->close(ctx->decoder.dictation_gpu);
++    ctx->decoder.dictation_gpu = NULL;
++    ctx->kv_cache_len = 0;
++    if (qwen_decoder_load(&ctx->decoder, ctx->safetensors, &ctx->config) != 0) return NULL;
++    ctx->decoder.dictation_gpu_failed = 0;
++    return bridge_preview_cancelled(ctx) ? NULL : dictation_transcribe_audio(ctx, samples, n_samples);
++}
++
+ static int stream_encode_span(qwen_ctx_t *ctx, const float *samples, int n_samples,
+                               float **out_enc_output, int *out_seq_len) {
+     *out_enc_output = NULL;
+@@ -1758,19 +1817,19 @@
+         int off = 0;
+         for (int i = 0; i < PREFIX_HEAD_LEN; i++) {
+             tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   PROMPT_PREFIX_HEAD[i], dim);
+             off++;
+         }
+         for (int i = 0; i < ctx->n_prompt_tokens; i++) {
+             tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   ctx->prompt_tokens[i], dim);
+             off++;
+         }
+         for (int i = 0; i < PREFIX_TAIL_LEN; i++) {
+             tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   PROMPT_PREFIX_TAIL[i], dim);
+             off++;
+         }
+@@ -1784,18 +1843,18 @@
+         int suffix_off = prefix_len + enc_seq_len;
+         for (int i = 0; i < SUFFIX_BASE_LEN; i++)
+             tok_embed_bf16_to_f32(input_embeds + (suffix_off + i) * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   PROMPT_SUFFIX_BASE[i], dim);
+ 
+         for (int i = 0; i < ctx->n_force_prompt_tokens; i++)
+             tok_embed_bf16_to_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   ctx->force_prompt_tokens[i], dim);
+ 
+         int text_off = suffix_off + suffix_len;
+         for (int i = 0; i < n_prefix_tokens; i++)
+             tok_embed_bf16_to_f32(input_embeds + (text_off + i) * dim,
+-                                  ctx->decoder.tok_embeddings_bf16,
++                                  &ctx->decoder,
+                                   raw_tokens[prefix_offset + i], dim);
+ 
+         /* ---- Decoder prefill + first token ---- */
+@@ -1881,7 +1940,7 @@
+ 
+             chunk_tokens[n_chunk_tokens++] = token;
+ 
+-            tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
++            tok_embed_bf16_to_f32(tmp_embed, &ctx->decoder, token, dim);
+             token = qwen_decoder_forward(ctx, tmp_embed);
+         }
+ 
+--- a/qwen_asr_encoder.c
++++ b/qwen_asr_encoder.c
+@@ -232,7 +232,20 @@
+         for (int m = 0; m < 128; m++) {
+             memcpy(chunk_mel + m * chunk_w, mel + m * mel_frames + start,
+                    chunk_w * sizeof(float));
++        }
++        /* Later speech can change normalization or noise reduction in earlier frames.
++         * Reuse only a complete chunk whose actual post-processing input matches exactly. */
++        float **slot = c < 24 && chunk_w == chunk_size ? &ctx->dictation_conv_chunks[c] : NULL;
++        size_t mel_bytes = (size_t)128 * chunk_w * sizeof(float);
++        size_t projected_bytes = (size_t)tokens_per_chunk * d_model * sizeof(float);
++        if (slot && *slot && !memcmp(*slot, chunk_mel, mel_bytes)) {
++            memcpy(x + (size_t)token_offset * d_model, (char *)*slot + mel_bytes, projected_bytes);
++            free(chunk_mel);
++            token_offset += tokens_per_chunk;
++            continue;
+         }
++        if (slot && !*slot) *slot = malloc(mel_bytes + projected_bytes);
++        if (slot && *slot) memcpy(*slot, chunk_mel, mel_bytes);
+ 
+         /* Conv2D layer 1: [1, 128, chunk_w] -> [480, 64, w1] */
+         int h1 = (128 + 2 - 3) / 2 + 1; /* 64 */
+@@ -285,6 +298,7 @@
+         qwen_sinusoidal_pe(pe, w3, d_model);
+         qwen_add_inplace(projected, pe, w3 * d_model);
+         free(pe);
++        if (slot && *slot) memcpy((char *)*slot + mel_bytes, projected, projected_bytes);
+ 
+         token_offset += w3;
+     }
+--- a/qwen_asr_decoder.c
++++ b/qwen_asr_decoder.c
+@@ -279,6 +279,12 @@
+  * ======================================================================== */
+ 
+ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_len) {
++    if (ctx->decoder.dictation_gpu) {
++        if (bridge_gpu_library()->forward(ctx->decoder.dictation_gpu, input_embeds, seq_len, ctx->kv_cache_len, 0) < 0)
++            ctx->decoder.dictation_gpu_failed = 1;
++        else ctx->kv_cache_len += seq_len;
++        return;
++    }
+     qwen_decoder_t *dec = &ctx->decoder;
+     const qwen_config_t *cfg = &ctx->config;
+     int dim = cfg->dec_hidden;
+@@ -406,6 +412,12 @@
+ }
+ 
+ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
++    if (ctx->decoder.dictation_gpu) {
++        int token = bridge_gpu_library()->forward(ctx->decoder.dictation_gpu, input_embed, 1, ctx->kv_cache_len, 1);
++        if (token < 0) { ctx->decoder.dictation_gpu_failed = 1; return QWEN_TOKEN_IM_END; }
++        ctx->kv_cache_len++;
++        return token;
++    }
+     qwen_decoder_t *dec = &ctx->decoder;
+     const qwen_config_t *cfg = &ctx->config;
+     int dim = cfg->dec_hidden;

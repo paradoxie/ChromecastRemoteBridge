@@ -63,6 +63,23 @@ final class BridgeInputTests: XCTestCase {
         XCTAssertEqual(model.connectionText, "按键已连接")
     }
 
+    func testVoiceWakeFollowsFirstUsableHIDAndReconnect() {
+        let monitor = RemoteKeyMonitor()
+        var wakes = 0
+        monitor.onRemoteWake = { wakes += 1 }
+        monitor.deviceAdded(1, result: kIOReturnNotPermitted)
+        XCTAssertEqual(wakes, 0)
+        monitor.deviceAdded(1, result: kIOReturnSuccess)
+        monitor.deviceAdded(2, result: kIOReturnSuccess)
+        monitor.receive(Data([0x42, 0]), reportID: 2, from: 2)
+        monitor.receive(Data([0, 0]), reportID: 2, from: 2)
+        XCTAssertEqual(wakes, 1)
+        monitor.deviceRemoved(1)
+        monitor.deviceRemoved(2)
+        monitor.deviceAdded(3, result: kIOReturnSuccess)
+        XCTAssertEqual(wakes, 2)
+    }
+
     func testReplacementUsesLiveCandidatesAndSkipsFailedAttempts() {
         let previous = UUID(), replacement = UUID()
         let live = [(previous, "Chromecast Remote"), (replacement, "Chromecast Voice Remote")]
@@ -89,17 +106,175 @@ final class BridgeInputTests: XCTestCase {
 
     func testUnicodeInputPreservesLongTextAndSurrogatePairs() throws {
         let input = String(repeating: "语", count: 19) + "🎙️中文 👩🏽‍💻\n第二行" + String(repeating: "字", count: 42)
-        let events = try XCTUnwrap(SystemEventPoster.unicodeEvents(for: input))
         var result = ""
-        for (index, event) in events.enumerated() {
-            XCTAssertEqual(event.type, index.isMultiple(of: 2) ? .keyDown : .keyUp)
-            var units = [UniChar](repeating: 0, count: 20), length = 0
-            event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
-            let part = String(decoding: units.prefix(length), as: UTF16.self)
-            XCTAssertFalse(part.contains("�"))
-            if index.isMultiple(of: 2) { result += part }
+        for character in input {
+            let events = try XCTUnwrap(SystemEventPoster.unicodeEvents(for: character))
+            XCTAssertEqual(events.map(\.type), [.keyDown, .keyUp])
+            for event in events {
+                var units = [UniChar](repeating: 0, count: 20), length = 0
+                event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+                let part = String(decoding: units.prefix(length), as: UTF16.self)
+                XCTAssertEqual(part, String(character))
+                if event.type == .keyDown { result += part }
+            }
         }
         XCTAssertEqual(result, input)
+    }
+
+    @MainActor func testMissingReleaseDestinationDoesNotTouchThePasteboard() async {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("保留", forType: .string)
+        let before = board.changeCount
+        let delivery = await SystemEventPoster.pasteText("不要误填", to: nil) { true }
+        XCTAssertEqual(delivery, .unconfirmed)
+        XCTAssertEqual(board.changeCount, before)
+    }
+
+    func testExtendedGraphemeLongerThanAKeyboardEventCannotBePartiallyDispatched() {
+        let character = "a" + String(repeating: "\u{0301}", count: 24)
+        XCTAssertEqual(character.count, 1)
+        XCTAssertNil(SystemEventPoster.unicodeEvents(for: Character(character)))
+    }
+
+    @MainActor func testCancelledCorrectionKeepsCaretAndComplexTextIsInsertedWithoutClipboard() async throws {
+        try XCTSkipUnless(SystemEventPoster.isAccessibilityTrusted() && !IsSecureEventInputEnabled(), "需要本机辅助功能权限")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Fixtures/DictationEditor.swift")
+        let binary = directory.appendingPathComponent("Editor")
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        compiler.arguments = ["swiftc", fixture.path, "-o", binary.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0)
+        let ready = directory.appendingPathComponent("ready")
+        let child = Process()
+        child.executableURL = binary
+        child.arguments = [ready.path, board.name.rawValue]
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: ready.path), child.isRunning, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(child.isRunning)
+        var activity: UInt64 = 0
+        func capture() -> DictationTarget.Destination? {
+            DictationTarget.Destination.capture(activity: { activity }, frontmostPID: { child.processIdentifier })
+        }
+        var captured = capture()
+        while captured?.target.focusedField() == nil, child.isRunning, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            captured = capture()
+        }
+        let destination = try XCTUnwrap(captured)
+        let field = try XCTUnwrap(destination.target.focusedField())
+        var insertion: DictationTarget.Insertion?
+        let first = await SystemEventPoster.pasteText("听写", to: destination, onConfirmed: { insertion = $0 }) { true }
+        XCTAssertEqual(first, .confirmed)
+        let receipt = try XCTUnwrap(insertion)
+        let protected = NSPasteboardItem()
+        protected.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([protected]))
+        let count = board.changeCount
+        let cancelled = await SystemEventPoster.pasteText("已取消的修订", replacing: receipt) {
+            DictationTarget.position(in: field)?.length == 0
+        }
+        XCTAssertEqual(cancelled, .unconfirmed)
+        XCTAssertEqual(DictationTarget.position(in: field), receipt.after)
+        XCTAssertTrue(receipt.canReplace)
+        XCTAssertEqual(board.changeCount, count)
+
+        var multiline: DictationTarget.Insertion?
+        let changed = await SystemEventPoster.pasteText("两行\n修订", replacing: receipt, onConfirmed: { multiline = $0 }) { true }
+        XCTAssertEqual(changed, .confirmed)
+        XCTAssertEqual(board.changeCount, count)
+        let replacement = try XCTUnwrap(multiline)
+        board.clearContents()
+        board.setString("原剪贴板", forType: .string)
+        let character = "a" + String(repeating: "\u{0301}", count: 24)
+        let corrected = await SystemEventPoster.pasteText(character, replacing: replacement) { true }
+        XCTAssertEqual(corrected, .confirmed)
+        XCTAssertEqual(board.string(forType: .string), "原剪贴板")
+
+        func setEditor(_ mode: String) async throws {
+            let done = directory.appendingPathComponent("done")
+            try? FileManager.default.removeItem(at: done)
+            try mode.write(to: directory.appendingPathComponent("command"), atomically: true, encoding: .utf8)
+            let limit = ContinuousClock.now + .seconds(2)
+            while !FileManager.default.fileExists(atPath: done.path), ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: done.path))
+        }
+        try await setEditor("甲")
+        let old = capture()
+        try await setEditor("乙")
+        let switched = await SystemEventPoster.pasteText("错位", to: old) { true }
+        XCTAssertEqual(switched, .needsCaret)
+        let staleClick = await SystemEventPoster.typeAtChosenCaret("错位", to: old) { true }
+        XCTAssertEqual(staleClick, .unconfirmed)
+        XCTAssertEqual(DictationTarget.text(in: field, range: CFRange(location: 0, length: 4)), "前乙稿后")
+        try await setEditor("table")
+        XCTAssertNil(capture())
+        try await setEditor("乙")
+        let interrupted = capture()
+        activity += 1
+        let afterInteraction = await SystemEventPoster.pasteText("错位", to: interrupted) { true }
+        XCTAssertEqual(afterInteraction, .needsCaret)
+        try await setEditor("opaque")
+        let opaque = capture()
+        let automatic = await SystemEventPoster.pasteText("口述", to: opaque) { true }
+        XCTAssertEqual(automatic, .needsCaret)
+        let explicit = await SystemEventPoster.typeAtChosenCaret("口述", to: opaque) { true }
+        XCTAssertEqual(explicit, .dispatched)
+        try await setEditor("field")
+        XCTAssertEqual(DictationTarget.text(in: field, range: CFRange(location: 0, length: 4)), "前口述后")
+        XCTAssertEqual(board.string(forType: .string), "原剪贴板")
+    }
+
+    func testRecoveredDraftsFollowRecordingOrderWhenDeliveriesFinishOutOfOrder() {
+        var recovery = DictationRecovery()
+        recovery.save("后一句的已识别部分", turn: 3)
+        recovery.save("前一句写入待核对", turn: 2)
+        XCTAssertEqual(recovery.entries.map(\.turn), [2, 3])
+    }
+
+    func testRecoveryExpiresIndividuallyAndRetainsTheLatestCompleteDrafts() {
+        let now = ContinuousClock.now
+        var recovery = DictationRecovery()
+        for turn in 0..<12 {
+            recovery.save("重复内容", turn: turn, at: now + .seconds(turn))
+        }
+        XCTAssertEqual(recovery.entries.map(\.turn), Array(4..<12))
+        recovery.remove(turn: 5)
+        recovery.expire(at: now + .seconds(606))
+        XCTAssertEqual(recovery.entries.map(\.turn), Array(7..<12))
+        recovery.save("修订", turn: 11, at: now + .seconds(607))
+        XCTAssertEqual(recovery.entries.filter { $0.turn == 11 }.map(\.text), ["修订"])
+        let long = String(repeating: "稿", count: 100_000)
+        recovery.save(long, turn: 12, at: now + .seconds(608))
+        XCTAssertEqual(recovery.entries.map(\.text), [long])
+        recovery.expire(at: now + .seconds(1208))
+        XCTAssertTrue(recovery.entries.isEmpty)
+    }
+
+    func testDiagnosticLogHasAHardSizeLimit() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("test.log")
+        let limit = BridgeLogger.maximumBytes
+        try BridgeLogger.append(Data(repeating: 1, count: limit), to: url)
+        try BridgeLogger.append(Data([2]), to: url)
+        try BridgeLogger.append(Data(repeating: 3, count: limit + 1), to: url)
+        XCTAssertEqual(try Data(contentsOf: url), Data([2]))
     }
 
     func testRecognitionRequestRequiresLocalAudioProcessing() {
@@ -150,6 +325,21 @@ final class BridgeInputTests: XCTestCase {
         let before = DictationTarget.Position(location: 0, length: 0, count: 2)
         let moved = DictationTarget.Position(location: 2, length: 0, count: 2)
         XCTAssertFalse(DictationTarget.confirms("听写", before: before, after: moved) { _ in "听写" })
+    }
+
+    func testCursorMovementWithUnknownDocumentLengthCannotConfirmIdenticalText() {
+        let before = DictationTarget.Position(location: 0, length: 0, count: nil)
+        let after = DictationTarget.Position(location: 2, length: 0, count: nil)
+        XCTAssertFalse(DictationTarget.confirms("听写", before: before, after: after) { _ in "听写" })
+        XCTAssertTrue(DictationTarget.confirms("听写", before: before, after: after, changedDuringInput: true) { _ in "听写" })
+    }
+
+    func testInvalidReportedRangesCannotOverflowDuringVerification() {
+        let end = DictationTarget.Position(location: 0, length: 0, count: 4)
+        for before in [DictationTarget.Position(location: NSNotFound, length: 0, count: nil),
+                       .init(location: 1, length: 0, count: Int.max), .init(location: 0, length: 8, count: 4)] {
+            XCTAssertFalse(DictationTarget.confirms("听写", before: before, after: end) { _ in XCTFail(); return nil })
+        }
     }
 
     func testEditorRollbackResetsTheConfirmationInterval() {

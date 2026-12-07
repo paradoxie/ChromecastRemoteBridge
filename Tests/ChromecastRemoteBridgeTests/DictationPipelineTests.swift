@@ -3,6 +3,53 @@ import XCTest
 @testable import ChromecastRemoteBridge
 
 final class DictationPipelineTests: XCTestCase {
+    func testSetupFailureStopsOncePreservesPartialAndRetriesOnTheNextPress() {
+        var callbacks: [(SpeechOutput) -> Void] = [], results: [SpeechOutput] = [], stops: [String] = []
+        let pipeline = DictationPipeline { _, _, _, done in callbacks.append(done) }
+        pipeline.onSetupRequired = { reason in
+            stops.append(reason)
+            pipeline.markInterrupted(reason)
+            pipeline.prepareToFinish()
+        }
+        pipeline.begin(keepingAudio: true, onRawFinal: { _ in XCTFail("预览不能写入") }) { output, audio in
+            results.append(output)
+            XCTAssertTrue(audio.isEmpty)
+        }
+        pipeline.append(Array(repeating: 0.2, count: 16_000))
+        callbacks.removeFirst()(.text("早期预览"))
+        pipeline.append(Array(repeating: 0.2, count: 18_000))
+        let blocked = RemoteVoiceDictationManager.appleFailure(NSError(domain: "kLSRErrorDomain", code: 201), partial: "最新预览")
+        callbacks.removeFirst()(blocked)
+        pipeline.append(Array(repeating: 0.2, count: 24 * 16_000))
+        pipeline.finish()
+        XCTAssertTrue(callbacks.isEmpty)
+        XCTAssertEqual(stops, ["系统听写未开启"])
+        XCTAssertEqual(results, [blocked])
+        pipeline.begin { results.append($0) }
+        pipeline.append([0.2])
+        pipeline.finish()
+        callbacks.removeFirst()(.text("模型已就绪"))
+        XCTAssertEqual(results.last, .text("模型已就绪"))
+    }
+
+    func testLateSetupFailureKeepsTheNewerRecordingActive() {
+        var callbacks: [(SpeechOutput) -> Void] = [], results: [SpeechOutput] = []
+        let pipeline = DictationPipeline { _, _, _, done in callbacks.append(done) }
+        pipeline.onSetupRequired = { _ in XCTFail("过期错误不能停止新录音") }
+        pipeline.onResult = { results.append($0) }
+        pipeline.begin()
+        pipeline.append(Array(repeating: 0.2, count: 16_000))
+        pipeline.finish()
+        pipeline.begin()
+        pipeline.append([0.2])
+        let failure = SpeechOutput.failed("系统听写未开启", recovered: "旧句", containsPreview: true, hint: .setupRequired)
+        callbacks.removeFirst()(failure)
+        pipeline.finish()
+        callbacks.removeFirst()(.text("新句"))
+        XCTAssertEqual(results, [failure, .text("新句")])
+        XCTAssertTrue(callbacks.isEmpty)
+    }
+
     func testEachFinalGoesToTheDestinationCapturedForItsOwnRecording() {
         var callbacks: [(SpeechOutput) -> Void] = []
         let pipeline = DictationPipeline { _, _, _, done in callbacks.append(done) }
@@ -99,7 +146,75 @@ final class DictationPipelineTests: XCTestCase {
         pipeline.finish()
         callbacks.removeFirst()(.failed("识别中断"))
         callbacks.removeFirst()(.text("后半句"))
-        XCTAssertEqual(results, [.failed("识别中断")])
+        XCTAssertEqual(results, [.failed("识别中断", recovered: "后半句")])
+    }
+
+    func testInterruptedDictationKeepsOnlyFinalizedTextWithAGapAndCannotTriggerAShortcut() {
+        var completions: [(SpeechOutput) -> Void] = []
+        let pipeline = DictationPipeline { _, _, _, done in completions.append(done) }
+        var delivered: [SpeechOutput] = []
+        pipeline.begin(keepingAudio: true, onRawFinal: { _ in XCTFail("残缺听写触发了语音指令") }) { output, audio in
+            delivered.append(output)
+            XCTAssertTrue(audio.isEmpty)
+        }
+        pipeline.append(Array(repeating: 0.1, count: 60 * 16_000))
+        pipeline.finish()
+        for result: SpeechOutput in [.text("以前的安排"), .failed("中断"), .text("另一件事。")] {
+            XCTAssertFalse(completions.isEmpty)
+            completions.removeFirst()(result)
+        }
+        XCTAssertTrue(completions.isEmpty)
+        XCTAssertEqual(delivered, [.failed("中断", recovered: "以前的安排\n另一件事")])
+    }
+
+    func testInterruptedFinalRetainsAnExplicitlyUnconfirmedPreview() {
+        let pipeline = DictationPipeline { _, _, preview, done in
+            done(preview == nil ? .failed("中断") : .text("浮层上已看到的字"))
+        }
+        var result: SpeechOutput?, previews = [String]()
+        pipeline.onPreview = { previews.append($0) }
+        pipeline.begin { result = $0 }
+        pipeline.append(Array(repeating: 0.25, count: 16_000))
+        pipeline.append(Array(repeating: 0.25, count: 500))
+        pipeline.markInterrupted("中断")
+        pipeline.finish()
+        XCTAssertEqual(previews, ["浮层上已看到的字"])
+        XCTAssertEqual(result, .failed("中断", recovered: "浮层上已看到的字", containsPreview: true))
+    }
+
+    func testSlowDecoderBoundsQueuedAudioAndReopensAdmissionAfterCancellation() {
+        let pipeline = DictationPipeline { _, _, _, _ in }
+        var warnings = 0
+        pipeline.onCapacityReached = { warnings += 1 }
+        for _ in 0..<12 {
+            pipeline.begin()
+            pipeline.append(Array(repeating: 0.2, count: 160_000))
+            pipeline.finish()
+        }
+        XCTAssertLessThanOrEqual(pipeline.queuedFrames, DictationPipeline.maximumQueuedFrames)
+        XCTAssertFalse(pipeline.canBegin)
+        XCTAssertGreaterThan(warnings, 0)
+        pipeline.cancel()
+        XCTAssertTrue(pipeline.canBegin)
+        XCTAssertEqual(pipeline.queuedFrames, 0)
+    }
+
+    func testConsecutiveEnglishWordsKeepTheirSpace() {
+        XCTAssertEqual(DictationPunctuation.separator(after: "hello", before: "world"), " ")
+        XCTAssertEqual(DictationPunctuation.separator(after: "3.", before: "14"), "")
+        XCTAssertEqual(DictationPunctuation.separator(after: "https://", before: "example"), "")
+    }
+
+    func testTotalRecognitionFailureProvidesNoRecoveryOrShortcut() {
+        let pipeline = DictationPipeline { _, _, _, done in done(.failed("中断")) }
+        var delivered: [SpeechOutput] = []
+        pipeline.begin(keepingAudio: true, onRawFinal: { _ in XCTFail() }) { output, audio in
+            delivered.append(output)
+            XCTAssertTrue(audio.isEmpty)
+        }
+        pipeline.append([0.1])
+        pipeline.finish()
+        XCTAssertEqual(delivered, [.failed("中断")])
     }
 
     func testSilenceAndAnUnopenedMicrophoneDoNotLoseThePriorTurn() {
@@ -152,6 +267,169 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertEqual(result, .text("明天下午出发"))
     }
 
+    func testPausedPrefixIsReusedForDisplayAndNeverSubmittedAsTheFinalRecording() {
+        for releaseDuringPreview in [false, true] {
+            var requests: [(audio: [Float], progress: Progress?, done: (SpeechOutput) -> Void)] = []
+            var previews: [String] = [], result: SpeechOutput?, segments: [DictationSegment] = []
+            let pipeline = DictationPipeline { audio, _, progress, done in requests.append((audio, progress, done)) }
+            pipeline.onPreview = { previews.append($0) }
+            pipeline.begin(keepingAudio: true) { result = $0; segments = $1 }
+            var audio = Array(repeating: Float(0.2), count: 64_000)
+            audio += Array(repeating: 0, count: 4_800)
+            audio += Array(repeating: 0.1, count: 1_600)
+            pipeline.append(audio)
+            let cut = requests[0].audio.count
+            XCTAssertTrue((64_000..<68_800).contains(cut))
+            requests[0].done(.text("第一段，"))
+
+            let more = Array(repeating: Float(0.1), count: 32_000)
+            audio += more
+            pipeline.append(more)
+            XCTAssertEqual(requests[1].audio, Array(audio[cut...]))
+            if !releaseDuringPreview {
+                requests[1].done(.text("临时预览"))
+                XCTAssertEqual(previews.last, "第一段，临时预览")
+            }
+            pipeline.prepareToFinish()
+            if releaseDuringPreview {
+                XCTAssertEqual(requests[1].progress?.isCancelled, true)
+                requests[1].done(.text("过时的预览"))
+                XCTAssertEqual(previews.last, "第一段，")
+            }
+            XCTAssertEqual(requests[2].audio, audio)
+            if !releaseDuringPreview {
+                audio.append(0.04)
+                pipeline.append([0.04])
+            }
+            pipeline.finish()
+            if !releaseDuringPreview {
+                XCTAssertEqual(requests[2].progress?.isCancelled, true)
+                requests[2].done(.failed("已取消"))
+            }
+            XCTAssertEqual(requests.last?.audio, audio)
+            requests.last?.done(.text("完整核对过的句子。"))
+            XCTAssertEqual(result, .text("完整核对过的句子"))
+            XCTAssertEqual(segments.map(\.samples), [audio])
+        }
+    }
+
+    func testPreviewPrefixIsClearedAtTheFullRecognitionSegmentBoundary() {
+        var requests: [(audio: [Float], done: (SpeechOutput) -> Void)] = []
+        var previews: [String] = []
+        let pipeline = DictationPipeline { audio, _, _, done in requests.append((audio, done)) }
+        pipeline.onPreview = { previews.append($0) }
+        pipeline.begin()
+        var audio = Array(repeating: Float(0.2), count: 64_000) + Array(repeating: 0, count: 4_800)
+        pipeline.append(audio)
+        requests[0].done(.text("临时前缀"))
+        let rest = Array(repeating: Float(0.1), count: 24 * 16_000 - audio.count)
+        pipeline.append(rest)
+        audio += rest
+        let cut = requests[1].audio.count
+        requests[1].done(.text("定稿前段。"))
+        let next = Array(repeating: Float(0.08), count: 16_000)
+        audio += next
+        pipeline.append(next)
+        XCTAssertEqual(requests[2].audio, Array(audio[cut...]))
+        requests[2].done(.text("新段落"))
+        XCTAssertEqual(previews.last, "定稿前段。新段落")
+    }
+
+    func testQuietUnbrokenSpeechKeepsItsFullContext() {
+        var sizes: [Int] = []
+        let pipeline = DictationPipeline { audio, _, _, done in sizes.append(audio.count); done(.text("轻声说话")) }
+        let speech = Array(repeating: Float(0.002), count: 70_400)
+        pipeline.begin()
+        pipeline.append(speech)
+        pipeline.append(Array(speech.prefix(35_200)))
+        pipeline.finish()
+        XCTAssertEqual(sizes, [70_400, 105_600])
+    }
+
+    func testLongPauseFinalizesWhileRecordingAndKeepsTheCompleteAudioForRetry() {
+        var committed: [[Float]] = []
+        var deliveries = 0
+        var retained: [DictationSegment] = []
+        let pipeline = DictationPipeline { samples, _, preview, done in
+            if preview == nil { committed.append(samples) }
+            done(.text(samples.last == -0.008 ? "尾音" : preview == nil ? "定稿" : "预览"))
+        }
+        pipeline.begin(keepingAudio: true) { _, segments in deliveries += 1; retained = segments }
+        let before = Array(repeating: Float(0.1), count: 15 * 16_000)
+        let gap = Array(repeating: Float(0.0004), count: 16_000)
+        let after = Array(repeating: Float(0.03), count: 22_000)
+        pipeline.append(before)
+        pipeline.append(Array(gap.prefix(8_000)))
+        XCTAssertTrue(committed.isEmpty)
+        pipeline.append(Array(gap.dropFirst(8_000)))
+        XCTAssertEqual(deliveries, 0)
+        XCTAssertEqual(committed.count, 1)
+        XCTAssertTrue((before.count..<before.count + gap.count).contains(committed[0].count))
+        pipeline.append(after)
+        pipeline.prepareToFinish()
+        pipeline.append([-0.008])
+        pipeline.finish()
+        XCTAssertEqual(deliveries, 1)
+        XCTAssertEqual(retained.map(\.original), ["定稿", "尾音"])
+        XCTAssertEqual(retained.flatMap(\.samples), before + gap + after + [-0.008])
+    }
+
+    func testSilenceReusesIdenticalDecodeAndOneQuietLateSampleInvalidatesIt() {
+        for late in [false, true] {
+            var sizes: [Int] = [], results: [SpeechOutput] = []
+            let pipeline = DictationPipeline { audio, _, _, done in
+                sizes.append(audio.count)
+                done(.text(String(audio.count)))
+            }
+            let speech = Array(repeating: Float(0.1), count: 25_600)
+            pipeline.begin { results.append($0) }
+            pipeline.append(speech)
+            for _ in 0..<400 { pipeline.append(Array(repeating: 0, count: 320)) }
+            XCTAssertEqual(sizes, [speech.count, speech.count + 6_400])
+            pipeline.prepareToFinish()
+            if late { pipeline.append([0.0001]) }
+            pipeline.finish()
+            let expected = late ? 153_601 : 32_000
+            XCTAssertEqual(results, [.text(String(expected))])
+            XCTAssertEqual(sizes.count, late ? 3 : 2)
+        }
+    }
+
+    func testEarlyFinalizationKeepsTheOriginal24SecondBoundary() {
+        let rate = 16_000
+        var audio = Array(repeating: Float(0.1), count: 25 * rate)
+        audio.replaceSubrange(15 * rate..<16 * rate, with: repeatElement(0.0003, count: rate))
+        audio.replaceSubrange(21 * rate..<(21 * rate + 8_000), with: repeatElement(0, count: 8_000))
+        var finalized = 0, cuts: [Int] = []
+        let pipeline = DictationPipeline { samples, _, preview, done in
+            if preview == nil { finalized += samples.count; cuts.append(finalized) }
+            done(.text("正文"))
+        }
+        pipeline.begin()
+        for start in stride(from: 0, to: audio.count, by: 320) {
+            pipeline.append(Array(audio[start..<start + 320]))
+        }
+        XCTAssertEqual(cuts.count, 2)
+        XCTAssertTrue(cuts.first.map { (15 * rate..<16 * rate).contains($0) } == true)
+        XCTAssertTrue(cuts.last.map { (21 * rate..<21 * rate + 8_000).contains($0) } == true)
+        pipeline.finish()
+    }
+
+    func testSteadyBackgroundStopsPreviewsAndQuietSpeechRestartsThem() {
+        var previews = 0
+        let pipeline = DictationPipeline { _, _, progress, done in
+            if progress != nil { previews += 1 }
+            done(.text("正在说"))
+        }
+        pipeline.begin()
+        pipeline.append(Array(repeating: 0.1, count: 32_000))
+        for _ in 0..<500 { pipeline.append(Array(repeating: 0.0004, count: 320)) }
+        XCTAssertEqual(previews, 1)
+        pipeline.append(Array(repeating: 0.003, count: 6_400))
+        XCTAssertEqual(previews, 2)
+        pipeline.finish()
+    }
+
     func testDictationOmitsOnlyAnOrdinaryTrailingChineseFullStop() {
         let cases = [
             ("我马上到。", "我马上到"), ("我先走了。你慢慢来。", "我先走了。你慢慢来"),
@@ -168,6 +446,83 @@ final class DictationPipelineTests: XCTestCase {
             pipeline.finish()
             XCTAssertEqual(result, .text(expected), raw)
         }
+    }
+
+    func testSpelledInitialsInDictationKeepSurroundingWordsAndBoundaries() {
+        let cases = [
+            ("咱们这个A P P的内存优化还能做到极致吗？", "咱们这个APP的内存优化还能做到极致吗？"),
+            ("用 A I 检查 A P I 和 S D K。", "用 AI 检查 API 和 SDK"),
+            ("A P P Store、C P U / G P U", "APP Store、CPU / GPU"),
+            ("全角Ａ　Ｐ　Ｐ", "全角ＡＰＰ"),
+            ("🙂用U\u{00A0}S\u{202F}B连接，再查H D M I！", "🙂用USB连接，再查HDMI！"),
+            ("I need a U S B adapter from the App Store.", "I need a USB adapter from the App Store."),
+            ("Use 'A P I' and the A P I’s output.", "Use 'API' and the API’s output."),
+            ("Visual Studio Code 和 App Store", "Visual Studio Code 和 App Store"),
+            ("PLAN A IS READY. IT’S A TEST.", "PLAN A IS READY. IT’S A TEST."),
+            ("原有 APP、App、app、macOS 和 USB-C", "原有 APP、App、app、macOS 和 USB-C"),
+            ("A、B、C，A/B，A-B，H 2 O，v2A P，id_B C", "A、B、C，A/B，A-B，H 2 O，v2A P，id_B C"),
+            ("C P U\nG P U\tU I", "CPU\nGPU\tUI"),
+            ("A P I  S D K", "API  SDK")
+        ]
+        for (raw, expected) in cases {
+            let pipeline = DictationPipeline { _, _, _, done in done(.text(raw)) }
+            var result: SpeechOutput?
+            pipeline.begin { result = $0 }
+            pipeline.append([0.1])
+            pipeline.finish()
+            XCTAssertEqual(result, .text(expected), raw)
+        }
+    }
+
+    @MainActor func testThreeTextStylesApplyToPreviewWriteAndRetry() async {
+        let raw = "呃，我们周五不付款。第二点，金额是 1,280.50 元。最后，把 A P P 的记录发给我。"
+        let expected: [(DictationTextStyle, String)] = [
+            (.chat, "呃，我们周五不付款。第二点，金额是 1,280.50 元。最后，把 APP 的记录发给我"),
+            (.original, raw),
+            (.document, "我们周五不付款。\n\n第二点，金额是 1,280.50 元。\n\n最后，把 APP 的记录发给我。")
+        ]
+        for (style, result) in expected {
+            let pipeline = DictationPipeline { _, _, _, finish in finish(.text(raw)) }
+            var preview: String?, output: SpeechOutput?, segments: [DictationSegment] = []
+            pipeline.onPreview = { preview = $0 }
+            pipeline.begin(keepingAudio: true, style: style) { output = $0; segments = $1 }
+            pipeline.append(Array(repeating: 0.1, count: 9_600))
+            pipeline.finish()
+            XCTAssertEqual(preview, result)
+            XCTAssertEqual(output, .text(result))
+            let retried = await DictationPipeline.retry(segments, vocabulary: DictationVocabulary("APP"), style: style) { _, _ in .text(raw) }
+            XCTAssertEqual(retried, output)
+        }
+    }
+
+    func testDocumentPreservesQuotedSpeechDecimalsQuestionsAndExistingBreaks() {
+        let raw = "他说：“先保留这句话。呃，不行！最后，这也要保留。”\n\nVersion 2.3 is ready. The deadline is 3 p.m. tomorrow.\n嗯，别改金额！"
+        let pipeline = DictationPipeline { _, _, _, done in done(.text(raw)) }
+        var result: SpeechOutput?
+        pipeline.begin(keepingAudio: false, style: .document) { output, _ in result = output }
+        pipeline.append([0.1])
+        pipeline.finish()
+        XCTAssertEqual(result, .text(raw))
+    }
+
+    @MainActor func testSpelledInitialsAcrossSegmentsMatchPreviewFinalAndRetry() async {
+        var previews: [String] = [], final: SpeechOutput?, segments: [DictationSegment] = []
+        let pipeline = DictationPipeline { samples, _, _, done in
+            done(.text(samples.last == -0.1 ? "P Store。" : "打开A P"))
+        }
+        pipeline.onPreview = { previews.append($0) }
+        pipeline.begin(keepingAudio: true) { result, parts in final = result; segments = parts }
+        let first = Array(repeating: Float(0.1), count: 24 * 16_000)
+        pipeline.append(first)
+        pipeline.append(Array(repeating: -0.1, count: 9_600))
+        pipeline.finish()
+        XCTAssertEqual(previews.first, "打开AP")
+        XCTAssertEqual(previews.last, "打开APP Store")
+        XCTAssertEqual(final, .text("打开APP Store"))
+        let retry = await DictationPipeline.retry(segments, vocabulary: DictationVocabulary("Store")) { samples, _ in
+            .text(samples.last == -0.1 ? "P Store。" : "打开A P")
+        }
+        XCTAssertEqual(retry, final)
     }
 
     func testAdjacentSpokenClausesTakeOneComma() {
@@ -420,7 +775,7 @@ final class DictationPipelineTests: XCTestCase {
 
         let failing = DictationPipeline { samples, _, _, done in done(samples.count > 16_000 ? .text("第一段") : .failed("失败")) }
         failing.begin(keepingAudio: true) { output, parts in
-            XCTAssertEqual(output, .failed("失败"))
+            XCTAssertEqual(output, .failed("失败", recovered: "第一段"))
             XCTAssertTrue(parts.isEmpty)
         }
         failing.append(Array(repeating: 0.1, count: 24 * 16_000))

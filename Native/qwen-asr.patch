@@ -8,7 +8,45 @@
  
  /* ========================================================================
   * Constants
-@@ -242,8 +243,17 @@
+@@ -74,13 +75,13 @@
+
+ typedef struct {
+     /* Self-attention (ALL have biases) - pre-converted to f32 */
+-    float *wq_weight;          /* [d_model, d_model] */
++    const uint8_t *wq_weight;  /* [d_model, d_model] */
+     float *wq_bias;            /* [d_model] */
+-    float *wk_weight;          /* [d_model, d_model] */
++    const uint8_t *wk_weight;  /* [d_model, d_model] */
+     float *wk_bias;            /* [d_model] */
+-    float *wv_weight;          /* [d_model, d_model] */
++    const uint8_t *wv_weight;  /* [d_model, d_model] */
+     float *wv_bias;            /* [d_model] */
+-    float *wo_weight;          /* [d_model, d_model] */
++    const uint8_t *wo_weight;  /* [d_model, d_model] */
+     float *wo_bias;            /* [d_model] */
+
+     /* Pre-attention LayerNorm (with bias) */
+@@ -88,9 +89,9 @@
+     float *attn_norm_bias;     /* [d_model] */
+
+     /* FFN: GELU(fc1(x)) -> fc2 (ALL have biases) - pre-converted to f32 */
+-    float *fc1_weight;         /* [ffn_dim, d_model] */
++    const uint8_t *fc1_weight; /* [ffn_dim, d_model] */
+     float *fc1_bias;           /* [ffn_dim] */
+-    float *fc2_weight;         /* [d_model, ffn_dim] */
++    const uint8_t *fc2_weight; /* [d_model, ffn_dim] */
+     float *fc2_bias;           /* [d_model] */
+
+     /* Pre-FFN LayerNorm (with bias) */
+@@ -203,6 +204,7 @@
+     float *pref_attn_out, *pref_proj_out, *pref_ffn_out;
+     float *pref_gate, *pref_gate_up;
+     int pref_seq_cap;
++    size_t pref_bytes;
+
+     /* Cached RoPE tables for decoder positions */
+     float *rope_cache_cos, *rope_cache_sin;   /* [pos, head_dim] */
+@@ -242,8 +244,17 @@
      double perf_audio_ms;          /* input audio duration in milliseconds */
      double perf_encode_ms;         /* mel + encoder time in milliseconds */
      double perf_decode_ms;         /* decoder prefill + decode time in milliseconds */
@@ -26,7 +64,7 @@
  /* ========================================================================
   * Live Audio (incremental stdin streaming)
   * ======================================================================== */
-@@ -290,6 +300,7 @@
+@@ -290,6 +301,7 @@
  
  /* Transcribe from raw audio samples (mono float32, 16kHz) */
  char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples);
@@ -36,12 +74,13 @@
  char *qwen_transcribe_stdin(qwen_ctx_t *ctx);
 --- a/qwen_asr.c
 +++ b/qwen_asr.c
-@@ -23,11 +23,23 @@
+@@ -23,11 +23,24 @@
  #include <math.h>
  #include <limits.h>
  #include <sys/time.h>
 +#include "DictationVocabulary.h"
 +#include "DictationNoiseReduction.h"
++#include "DictationModelMemory.h"
  
  /* Global verbose flag */
  int qwen_verbose = 0;
@@ -60,7 +99,7 @@
  void qwen_set_token_callback(qwen_ctx_t *ctx, qwen_token_cb cb, void *userdata) {
      ctx->token_cb = cb;
      ctx->token_cb_userdata = userdata;
-@@ -80,9 +92,9 @@
+@@ -80,9 +93,9 @@
  static int normalize_language_name(const char *language, char *out, size_t out_cap) {
      if (!language || !out || out_cap < 2) return -1;
  
@@ -72,7 +111,7 @@
      if (len == 0 || len + 1 > out_cap) return -1;
  
      out[0] = (char)toupper((unsigned char)language[0]);
-@@ -258,6 +270,7 @@
+@@ -258,6 +271,7 @@
      ctx->past_text_conditioning = 0;
      ctx->skip_silence = 0;
  
@@ -80,20 +119,94 @@
      if (qwen_verbose >= 1) fprintf(stderr, "Model loaded.\n");
      return ctx;
  }
-@@ -331,6 +344,8 @@
+@@ -281,38 +295,44 @@
+     FREE0(ctx->encoder.conv1_weight); FREE0(ctx->encoder.conv1_bias);
+     FREE0(ctx->encoder.conv2_weight); FREE0(ctx->encoder.conv2_bias);
+     FREE0(ctx->encoder.conv3_weight); FREE0(ctx->encoder.conv3_bias);
+-    FREE0(ctx->encoder.conv_out_weight);
++    size_t enc_row = (size_t)ctx->config.enc_d_model * sizeof(float);
++    bridge_unmap_buffer(ctx->encoder.conv_out_weight, enc_row * ctx->config.enc_conv_proj_dim);
+
+     /* Encoder layers (weights are pre-converted f32, all allocated) */
++    /* On this backend the six matrices borrow their checkpoint pages; only the vectors are owned. */
+     for (int i = 0; i < ctx->config.enc_layers; i++) {
+         qwen_enc_layer_t *l = &ctx->encoder.layers[i];
+-        FREE0(l->wq_weight); FREE0(l->wq_bias);
+-        FREE0(l->wk_weight); FREE0(l->wk_bias);
+-        FREE0(l->wv_weight); FREE0(l->wv_bias);
+-        FREE0(l->wo_weight); FREE0(l->wo_bias);
++        FREE0(l->wq_bias);
++        FREE0(l->wk_bias);
++        FREE0(l->wv_bias);
++        FREE0(l->wo_bias);
+         FREE0(l->attn_norm_weight); FREE0(l->attn_norm_bias);
+-        FREE0(l->fc1_weight); FREE0(l->fc1_bias);
+-        FREE0(l->fc2_weight); FREE0(l->fc2_bias);
++        FREE0(l->fc1_bias);
++        FREE0(l->fc2_bias);
+         FREE0(l->ffn_norm_weight); FREE0(l->ffn_norm_bias);
+     }
+     FREE0(ctx->encoder.ln_post_weight); FREE0(ctx->encoder.ln_post_bias);
+-    FREE0(ctx->encoder.proj1_weight); FREE0(ctx->encoder.proj1_bias);
+-    FREE0(ctx->encoder.proj2_weight); FREE0(ctx->encoder.proj2_bias);
++    bridge_unmap_buffer(ctx->encoder.proj1_weight, enc_row * ctx->config.enc_d_model);
++    bridge_unmap_buffer(ctx->encoder.proj2_weight, enc_row * ctx->config.enc_output_dim);
++    FREE0(ctx->encoder.proj1_bias); FREE0(ctx->encoder.proj2_bias);
+
+     /* Decoder layers */
+     for (int i = 0; i < ctx->config.dec_layers; i++) {
+         qwen_dec_layer_t *l = &ctx->decoder.layers[i];
+         FREE0(l->q_norm_weight); FREE0(l->k_norm_weight);
+         FREE0(l->input_norm); FREE0(l->post_attn_norm);
+-        FREE0(l->gate_up_fused_bf16);
++        bridge_unmap_buffer(l->gate_up_fused_bf16,
++                            2 * (size_t)ctx->config.dec_intermediate * ctx->config.dec_hidden * sizeof(uint16_t));
+     }
+     FREE0(ctx->decoder.norm);
+
+     #undef FREE0
+
+     /* KV cache */
+-    free(ctx->kv_cache_k);
+-    free(ctx->kv_cache_v);
++    size_t kv_bytes = (size_t)ctx->config.dec_layers * ctx->kv_cache_max *
++                      ctx->config.dec_kv_heads * ctx->config.dec_head_dim * sizeof(float);
++    bridge_unmap_buffer(ctx->kv_cache_k, kv_bytes);
++    bridge_unmap_buffer(ctx->kv_cache_v, kv_bytes);
+
+     /* Persistent decoder buffers */
+     free(ctx->dec_x); free(ctx->dec_x_norm);
+@@ -322,14 +342,13 @@
+     free(ctx->dec_rope_cos); free(ctx->dec_rope_sin);
+
+     /* Persistent decoder prefill buffers */
+-    free(ctx->pref_x); free(ctx->pref_x_norm);
+-    free(ctx->pref_q); free(ctx->pref_k); free(ctx->pref_v);
+-    free(ctx->pref_attn_out); free(ctx->pref_proj_out); free(ctx->pref_ffn_out);
+-    free(ctx->pref_gate); free(ctx->pref_gate_up);
++    bridge_unmap_buffer(ctx->pref_x, ctx->pref_bytes);
+
+     /* Decoder RoPE caches */
      free(ctx->rope_cache_cos); free(ctx->rope_cache_sin);
      free(ctx->rope_inv_freq);
- 
-+    qwen_tokenizer_free(ctx->dictation_tokenizer);
 +
++    qwen_tokenizer_free(ctx->dictation_tokenizer);
+
      /* Prompt/language options */
      free(ctx->prompt);
-     free(ctx->force_language);
-@@ -726,6 +741,11 @@
+@@ -343,6 +362,7 @@
+     }
+
+     free(ctx);
++    bridge_release_bf16_buffers();
+ }
+
+ /* ========================================================================
+@@ -726,6 +746,11 @@
      ctx->kv_cache_len = 0; /* Reset KV cache for this segment */
      int prefill_len = total_seq - 1; /* prefill all but last */
      qwen_decoder_prefill(ctx, input_embeds, prefill_len);
-+    if (bridge_preview_cancelled(ctx)) {
++    if (ctx->kv_cache_len != prefill_len || bridge_preview_cancelled(ctx)) {
 +        free(input_embeds);
 +        free(tmp_embed);
 +        return NULL;
@@ -101,7 +214,7 @@
  
      /* First token from last prefill position */
      float *last_embed = input_embeds + (size_t)prefill_len * dim;
-@@ -738,7 +758,8 @@
+@@ -738,7 +763,8 @@
  
      /* ---- Autoregressive decode ---- */
      t0 = get_time_ms();
@@ -111,7 +224,7 @@
      int n_generated = 0;
      /* If language is forced, <asr_text> is already part of prompt suffix. */
      int past_asr_text = (ctx->n_force_prompt_tokens > 0 || n_past_tokens > 0) ? 1 : 0;
-@@ -749,6 +770,11 @@
+@@ -749,6 +775,11 @@
      text[0] = '\0';
  
      while (n_generated < max_tokens) {
@@ -123,7 +236,7 @@
          n_generated++;
  
          /* Check EOS */
-@@ -758,6 +784,10 @@
+@@ -758,6 +789,10 @@
          if (token == QWEN_TOKEN_ASR_TEXT) {
              past_asr_text = 1;
          } else if (past_asr_text) {
@@ -134,7 +247,7 @@
              /* Decode and emit this text token */
              const char *piece = qwen_tokenizer_decode(tokenizer, token);
              size_t piece_len = strlen(piece);
-@@ -790,9 +820,9 @@
+@@ -790,9 +825,9 @@
  
      /* Trim whitespace */
      size_t rlen = strlen(text);
@@ -146,7 +259,7 @@
      if (start != text) memmove(text, start, strlen(start) + 1);
  
      ctx->perf_total_ms += get_time_ms() - seg_t0;
-@@ -831,8 +861,8 @@
+@@ -831,8 +866,8 @@
  
  static int should_insert_boundary_space(int prev_ch, int next_ch) {
      if (prev_ch <= 0 || next_ch <= 0) return 0;
@@ -157,7 +270,7 @@
      if (ispunct((unsigned char)next_ch)) return 0;
      return 1;
  }
-@@ -852,7 +882,7 @@
+@@ -852,7 +887,7 @@
          st->saw_first_piece = 1;
          if (st->maybe_prepend_space) {
              unsigned char c0 = (unsigned char)piece[0];
@@ -166,7 +279,7 @@
                  st->downstream_cb(" ", st->downstream_userdata);
              }
          }
-@@ -861,12 +891,14 @@
+@@ -861,12 +896,14 @@
  }
  
  char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
@@ -181,7 +294,7 @@
      const float *audio_samples = samples;
      int audio_n_samples = n_samples;
      float *compacted_samples = NULL;
-@@ -883,20 +915,23 @@
+@@ -883,20 +920,23 @@
          }
      }
  
@@ -209,7 +322,7 @@
          free(compacted_samples);
          return NULL;
      }
-@@ -912,7 +947,6 @@
+@@ -912,7 +952,6 @@
      /* No splitting if segment_sec is 0 or audio fits in one segment */
      if (ctx->segment_sec <= 0 || audio_n_samples <= target_samples + margin_samples) {
          char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, NULL);
@@ -217,7 +330,7 @@
          free(compacted_samples);
          return text;
      }
-@@ -993,7 +1027,7 @@
+@@ -993,7 +1032,7 @@
              emit_state.downstream_cb = saved_cb;
              emit_state.downstream_userdata = saved_cb_userdata;
              emit_state.maybe_prepend_space =
@@ -226,7 +339,7 @@
              emit_state.saw_first_piece = 0;
              ctx->token_cb = segment_emit_cb;
              ctx->token_cb_userdata = &emit_state;
-@@ -1040,7 +1074,7 @@
+@@ -1040,7 +1079,7 @@
  
          int cut_pos = 0;
          if (do_boundary_cleanup) {
@@ -235,7 +348,7 @@
          }
          if (seg_text[cut_pos] == '\0') {
              free(seg_text);
-@@ -1069,7 +1103,6 @@
+@@ -1069,7 +1108,6 @@
  
      ctx->token_cb = saved_cb;
      ctx->token_cb_userdata = saved_cb_userdata;
@@ -243,7 +356,7 @@
      free(compacted_samples);
      return result;
  }
-@@ -1365,15 +1398,12 @@
+@@ -1365,15 +1403,12 @@
      }
  
      /* Load tokenizer */
@@ -260,7 +373,7 @@
          free(compacted_samples);
          return NULL;
      }
-@@ -1387,13 +1417,11 @@
+@@ -1387,13 +1422,11 @@
              fprintf(stderr, "Streaming: no token callback, using direct final refinement\n");
          }
          if (audio_n_samples > INT_MAX) {
@@ -274,7 +387,7 @@
          free(compacted_samples);
          return text;
      }
-@@ -1420,7 +1448,6 @@
+@@ -1420,7 +1453,6 @@
          free(stable_text_tokens);
          free(emitted_text_tokens);
          free(result);
@@ -282,7 +395,7 @@
          free(compacted_samples);
          return NULL;
      }
-@@ -1433,7 +1460,6 @@
+@@ -1433,7 +1465,6 @@
          free(stable_text_tokens);
          free(emitted_text_tokens);
          free(result);
@@ -290,7 +403,18 @@
          free(compacted_samples);
          return NULL;
      }
-@@ -2159,15 +2185,14 @@
+@@ -1789,6 +1820,10 @@
+             qwen_decoder_prefill(ctx,
+                                  input_embeds + (size_t)reused_prefill * dim,
+                                  delta_prefill);
++            if (ctx->kv_cache_len != prefill_len) {
++                free(input_embeds);
++                break;
++            }
+         }
+         prefill_total_tokens += prefill_len;
+         prefill_reused_tokens += reused_prefill;
+@@ -2159,15 +2194,14 @@
      free(raw_tokens);
      free(stable_text_tokens);
      free(emitted_text_tokens);
@@ -310,14 +434,146 @@
      return result;
 --- a/qwen_asr_encoder.c
 +++ b/qwen_asr_encoder.c
-@@ -47,6 +47,7 @@
-         fprintf(stderr, "encoder: weight not found: %s\n", name);
-         return NULL;
-     }
-+    if (sf->compact) return safetensors_get_f32(sf, t);
-     uint16_t *bf16 = safetensors_get_bf16_direct(sf, t);
-     if (!bf16) return NULL;
+@@ -14,6 +14,7 @@
+  */
+
+ #include "qwen_asr.h"
++#include "DictationModelMemory.h"
+ #include "qwen_asr_kernels.h"
+ #include "qwen_asr_safetensors.h"
+ #include <stdio.h>
+@@ -37,31 +38,25 @@
+     return safetensors_get_f32(sf, t);
+ }
+
+-/* Load bf16 weight and convert to f32 at load time.
+- * Encoder always processes batches, so pre-converting avoids
+- * repeated scratch-buffer conversion during forward pass. */
+-static float *load_bf16_as_f32(multi_safetensors_t *ms, const char *name) {
++static const uint8_t *mapped_layer_weight(multi_safetensors_t *ms, const char *name, int rows, int cols) {
+     safetensors_file_t *sf = NULL;
+     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
+-    if (!t) {
+-        fprintf(stderr, "encoder: weight not found: %s\n", name);
+-        return NULL;
+-    }
+-    uint16_t *bf16 = safetensors_get_bf16_direct(sf, t);
+-    if (!bf16) return NULL;
++    if (!t || t->dtype != DTYPE_BF16 || t->ndim != 2 || t->shape[0] != rows ||
++        t->shape[1] != cols || t->data_size != (size_t)rows * cols * sizeof(uint16_t)) return NULL;
++    return safetensors_data(sf, t);
++}
  
++/* Load bf16 weight and convert to f32 at load time.
++ * Encoder always processes batches, so pre-converting avoids
++ * repeated scratch-buffer conversion during forward pass. */
++static float *load_bf16_as_f32(multi_safetensors_t *ms, const char *name, int rows, int cols) {
++    const uint8_t *weight = mapped_layer_weight(ms, name, rows, cols);
++    if (!weight) return NULL;
+     /* Compute number of elements from tensor shape */
+-    size_t n = 1;
+-    for (int i = 0; i < t->ndim; i++) n *= t->shape[i];
+-
+-    float *f32 = (float *)malloc(n * sizeof(float));
+-    if (!f32) return NULL;
+-
+-    uint32_t *d = (uint32_t *)(void *)f32;
+-    for (size_t i = 0; i < n; i++)
+-        d[i] = ((uint32_t)bf16[i]) << 16;
+-
+-    return f32;
++    size_t n = (size_t)rows * cols;
++    float *out = bridge_map_buffer(n * sizeof(float));
++    if (out) bridge_bf16_to_f32(out, weight, n);
++    return out;
+ }
+
+ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
+@@ -86,29 +81,30 @@
+
+     /* Conv output projection (bf16, no bias) */
+     snprintf(name, sizeof(name), "%sconv_out.weight", ENC_PREFIX);
+-    enc->conv_out_weight = load_bf16_as_f32(ms, name);
++    enc->conv_out_weight = load_bf16_as_f32(ms, name, cfg->enc_d_model, cfg->enc_conv_proj_dim);
+     if (!enc->conv_out_weight) return -1;
+
+     /* Transformer layers */
++    const int dim = cfg->enc_d_model, ffn = cfg->enc_ffn_dim;
+     for (int i = 0; i < cfg->enc_layers; i++) {
+         qwen_enc_layer_t *l = &enc->layers[i];
+         const char *lp = ENC_PREFIX "layers";
+
+         /* Attention weights (bf16) and biases (f32) */
+         snprintf(name, sizeof(name), "%s.%d.self_attn.q_proj.weight", lp, i);
+-        l->wq_weight = load_bf16_as_f32(ms, name);
++        l->wq_weight = mapped_layer_weight(ms, name, dim, dim);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.q_proj.bias", lp, i);
+         l->wq_bias = load_f32(ms, name);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.k_proj.weight", lp, i);
+-        l->wk_weight = load_bf16_as_f32(ms, name);
++        l->wk_weight = mapped_layer_weight(ms, name, dim, dim);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.k_proj.bias", lp, i);
+         l->wk_bias = load_f32(ms, name);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.v_proj.weight", lp, i);
+-        l->wv_weight = load_bf16_as_f32(ms, name);
++        l->wv_weight = mapped_layer_weight(ms, name, dim, dim);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.v_proj.bias", lp, i);
+         l->wv_bias = load_f32(ms, name);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.out_proj.weight", lp, i);
+-        l->wo_weight = load_bf16_as_f32(ms, name);
++        l->wo_weight = mapped_layer_weight(ms, name, dim, dim);
+         snprintf(name, sizeof(name), "%s.%d.self_attn.out_proj.bias", lp, i);
+         l->wo_bias = load_f32(ms, name);
+
+@@ -120,11 +116,11 @@
+
+         /* FFN weights (bf16) and biases (f32) */
+         snprintf(name, sizeof(name), "%s.%d.fc1.weight", lp, i);
+-        l->fc1_weight = load_bf16_as_f32(ms, name);
++        l->fc1_weight = mapped_layer_weight(ms, name, ffn, dim);
+         snprintf(name, sizeof(name), "%s.%d.fc1.bias", lp, i);
+         l->fc1_bias = load_f32(ms, name);
+         snprintf(name, sizeof(name), "%s.%d.fc2.weight", lp, i);
+-        l->fc2_weight = load_bf16_as_f32(ms, name);
++        l->fc2_weight = mapped_layer_weight(ms, name, dim, ffn);
+         snprintf(name, sizeof(name), "%s.%d.fc2.bias", lp, i);
+         l->fc2_bias = load_f32(ms, name);
+
+@@ -135,7 +131,7 @@
+         l->ffn_norm_bias = load_f32(ms, name);
+
+         if (!l->wq_weight || !l->wk_weight ||
+-            !l->wv_weight || !l->wo_weight) {
++            !l->wv_weight || !l->wo_weight || !l->fc1_weight || !l->fc2_weight) {
+             fprintf(stderr, "encoder: failed to load layer %d weights\n", i);
+             return -1;
+         }
+@@ -150,11 +146,11 @@
+
+     /* Projection layers */
+     snprintf(name, sizeof(name), "%sproj1.weight", ENC_PREFIX);
+-    enc->proj1_weight = load_bf16_as_f32(ms, name);
++    enc->proj1_weight = load_bf16_as_f32(ms, name, dim, dim);
+     snprintf(name, sizeof(name), "%sproj1.bias", ENC_PREFIX);
+     enc->proj1_bias = load_f32(ms, name);
+     snprintf(name, sizeof(name), "%sproj2.weight", ENC_PREFIX);
+-    enc->proj2_weight = load_bf16_as_f32(ms, name);
++    enc->proj2_weight = load_bf16_as_f32(ms, name, cfg->enc_output_dim, dim);
+     snprintf(name, sizeof(name), "%sproj2.bias", ENC_PREFIX);
+     enc->proj2_bias = load_f32(ms, name);
+
+@@ -173,6 +169,11 @@
+                              int *out_seq_len) {
+     const qwen_config_t *cfg = &ctx->config;
+     qwen_encoder_t *enc = &ctx->encoder;
++    /* The fused decoder projection is the largest workspace in either supported model. */
++    if (!bridge_reserve_workspace((size_t)2 * cfg->dec_intermediate * cfg->dec_hidden)) {
++        *out_seq_len = 0;
++        return NULL;
++    }
+
+     int d_model = cfg->enc_d_model;
+     int n_heads = cfg->enc_heads;
 @@ -220,6 +221,7 @@
  
      /* Process each chunk through Conv2D + reshape + project + sinusoidal PE */
@@ -326,7 +582,7 @@
          int start = c * chunk_size;
          int end = start + chunk_size;
          if (end > mel_frames) end = mel_frames;
-@@ -309,8 +311,10 @@
+@@ -309,19 +311,21 @@
      float *ffn_out = (float *)malloc(total_tokens * d_model * sizeof(float));
  
      float scale = 1.0f / sqrtf((float)head_dim);
@@ -337,6 +593,42 @@
          qwen_enc_layer_t *l = &enc->layers[layer];
  
          /* ---- Self-attention ---- */
+         qwen_layer_norm(x_norm, x, l->attn_norm_weight, l->attn_norm_bias,
+                         total_tokens, d_model, 1e-5f);
+
+-        qwen_linear(q, x_norm, l->wq_weight, l->wq_bias,
++        bridge_linear_mapped(q, x_norm, l->wq_weight, l->wq_bias,
+                      total_tokens, d_model, d_model);
+-        qwen_linear(k, x_norm, l->wk_weight, l->wk_bias,
++        bridge_linear_mapped(k, x_norm, l->wk_weight, l->wk_bias,
+                      total_tokens, d_model, d_model);
+-        qwen_linear(v, x_norm, l->wv_weight, l->wv_bias,
++        bridge_linear_mapped(v, x_norm, l->wv_weight, l->wv_bias,
+                      total_tokens, d_model, d_model);
+
+         qwen_bidirectional_attention(attn_out, q, k, v,
+@@ -329,7 +333,7 @@
+                                       window_starts, n_windows);
+
+         /* Output projection + residual */
+-        qwen_linear(proj_out, attn_out, l->wo_weight, l->wo_bias,
++        bridge_linear_mapped(proj_out, attn_out, l->wo_weight, l->wo_bias,
+                      total_tokens, d_model, d_model);
+         qwen_add_inplace(x, proj_out, total_tokens * d_model);
+
+@@ -338,10 +342,10 @@
+                         total_tokens, d_model, 1e-5f);
+
+         /* GELU FFN: fc1 -> GELU -> fc2 */
+-        qwen_linear(ffn_mid, x_norm, l->fc1_weight, l->fc1_bias,
++        bridge_linear_mapped(ffn_mid, x_norm, l->fc1_weight, l->fc1_bias,
+                      total_tokens, d_model, ffn_dim);
+         qwen_gelu(ffn_mid, total_tokens * ffn_dim);
+-        qwen_linear(ffn_out, ffn_mid, l->fc2_weight, l->fc2_bias,
++        bridge_linear_mapped(ffn_out, ffn_mid, l->fc2_weight, l->fc2_bias,
+                      total_tokens, ffn_dim, d_model);
+         qwen_add_inplace(x, ffn_out, total_tokens * d_model);
+
 @@ -357,18 +361,19 @@
                   total_tokens, d_model, d_model);
      qwen_gelu(proj_mid, total_tokens * d_model);
@@ -361,7 +653,22 @@
  
 --- a/qwen_asr_decoder.c
 +++ b/qwen_asr_decoder.c
-@@ -39,7 +39,7 @@
+@@ -11,12 +11,14 @@
+  */
+
+ #include "qwen_asr.h"
++#include "DictationModelMemory.h"
+ #include "qwen_asr_kernels.h"
+ #include "qwen_asr_safetensors.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <math.h>
++#include <limits.h>
+
+ /* ========================================================================
+  * Weight Loading
+@@ -39,7 +41,7 @@
          fprintf(stderr, "decoder: weight not found: %s\n", name);
          return NULL;
      }
@@ -370,10 +677,12 @@
  }
  
  int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
-@@ -99,12 +99,18 @@
+@@ -98,13 +100,19 @@
+             int inter = cfg->dec_intermediate;
              int hidden = cfg->dec_hidden;
              size_t row_bytes = (size_t)hidden * sizeof(uint16_t);
-             l->gate_up_fused_bf16 = (uint16_t *)malloc(2 * (size_t)inter * row_bytes);
+-            l->gate_up_fused_bf16 = (uint16_t *)malloc(2 * (size_t)inter * row_bytes);
++            l->gate_up_fused_bf16 = bridge_map_buffer(2 * (size_t)inter * row_bytes);
 +            if (!l->gate_up_fused_bf16) return -1;
              for (int r = 0; r < inter; r++) {
                  memcpy(l->gate_up_fused_bf16 + (size_t)(2 * r) * hidden,
@@ -389,7 +698,107 @@
          }
  
          #endif
-@@ -305,6 +311,7 @@
+@@ -125,11 +133,16 @@
+ static int kv_cache_init(qwen_ctx_t *ctx, int max_seq) {
+     int kv_dim = ctx->config.dec_kv_heads * ctx->config.dec_head_dim;
+     size_t cache_size = (size_t)ctx->config.dec_layers * max_seq * kv_dim * sizeof(float);
+-    ctx->kv_cache_k = (float *)calloc(1, cache_size);
+-    ctx->kv_cache_v = (float *)calloc(1, cache_size);
++    ctx->kv_cache_k = bridge_map_buffer(cache_size);
++    ctx->kv_cache_v = bridge_map_buffer(cache_size);
++    if (!ctx->kv_cache_k || !ctx->kv_cache_v) {
++        bridge_unmap_buffer(ctx->kv_cache_k, cache_size);
++        bridge_unmap_buffer(ctx->kv_cache_v, cache_size);
++        ctx->kv_cache_k = ctx->kv_cache_v = NULL;
++        return -1;
++    }
+     ctx->kv_cache_len = 0;
+     ctx->kv_cache_max = max_seq;
+-    if (!ctx->kv_cache_k || !ctx->kv_cache_v) return -1;
+     return 0;
+ }
+
+@@ -144,9 +157,13 @@
+     size_t old_stride = (size_t)ctx->kv_cache_max * kv_dim;
+     size_t total = (size_t)ctx->config.dec_layers * new_stride * sizeof(float);
+
+-    float *new_k = (float *)calloc(1, total);
+-    float *new_v = (float *)calloc(1, total);
+-    if (!new_k || !new_v) { free(new_k); free(new_v); return -1; }
++    float *new_k = bridge_map_buffer(total);
++    float *new_v = bridge_map_buffer(total);
++    if (!new_k || !new_v) {
++        bridge_unmap_buffer(new_k, total);
++        bridge_unmap_buffer(new_v, total);
++        return -1;
++    }
+
+     size_t copy = (size_t)ctx->kv_cache_len * kv_dim * sizeof(float);
+     for (int l = 0; l < ctx->config.dec_layers; l++) {
+@@ -154,8 +171,9 @@
+         memcpy(new_v + l * new_stride, ctx->kv_cache_v + l * old_stride, copy);
+     }
+
+-    free(ctx->kv_cache_k);
+-    free(ctx->kv_cache_v);
++    size_t old_bytes = (size_t)ctx->config.dec_layers * old_stride * sizeof(float);
++    bridge_unmap_buffer(ctx->kv_cache_k, old_bytes);
++    bridge_unmap_buffer(ctx->kv_cache_v, old_bytes);
+     ctx->kv_cache_k = new_k;
+     ctx->kv_cache_v = new_v;
+     ctx->kv_cache_max = new_max;
+@@ -181,29 +199,27 @@
+
+     if (seq_len <= ctx->pref_seq_cap) return 0;
+
+-    int new_cap = ctx->pref_seq_cap > 0 ? ctx->pref_seq_cap : 64;
+-    while (new_cap < seq_len) new_cap *= 2;
+-
+-#define REALLOC_PREF(ptr, count) do {                                          \
+-    void *tmp__ = realloc((ptr), (size_t)(count) * sizeof(float));             \
+-    if (!tmp__) return -1;                                                      \
+-    (ptr) = (float *)tmp__;                                                     \
+-} while (0)
+-
+-    REALLOC_PREF(ctx->pref_x, new_cap * dim);
+-    REALLOC_PREF(ctx->pref_x_norm, new_cap * dim);
+-    REALLOC_PREF(ctx->pref_q, new_cap * q_dim);
+-    REALLOC_PREF(ctx->pref_k, new_cap * kv_dim);
+-    REALLOC_PREF(ctx->pref_v, new_cap * kv_dim);
+-    REALLOC_PREF(ctx->pref_attn_out, new_cap * q_dim);
+-    REALLOC_PREF(ctx->pref_proj_out, new_cap * dim);
+-    REALLOC_PREF(ctx->pref_ffn_out, new_cap * dim);
+-    REALLOC_PREF(ctx->pref_gate, new_cap * intermediate);
+-    REALLOC_PREF(ctx->pref_gate_up, new_cap * 2 * intermediate);
+-
+-#undef REALLOC_PREF
+-
+-    ctx->pref_seq_cap = new_cap;
++    size_t cap = ctx->pref_seq_cap ? (size_t)ctx->pref_seq_cap : 64;
++    while (cap < (size_t)seq_len) cap *= 2;
++    size_t width = 4 * dim + 2 * q_dim + 2 * kv_dim + 3 * intermediate;
++    if (cap > INT_MAX || cap > SIZE_MAX / sizeof(float) / width) return -1;
++    size_t bytes = cap * width * sizeof(float);
++    float *workspace = bridge_map_buffer(bytes);
++    if (!workspace) return -1;
++    /* Every prefill overwrites these activations; only the separate KV cache carries history. */
++    bridge_unmap_buffer(ctx->pref_x, ctx->pref_bytes);
++    ctx->pref_x = workspace;
++    ctx->pref_x_norm = ctx->pref_x + cap * dim;
++    ctx->pref_q = ctx->pref_x_norm + cap * dim;
++    ctx->pref_k = ctx->pref_q + cap * q_dim;
++    ctx->pref_v = ctx->pref_k + cap * kv_dim;
++    ctx->pref_attn_out = ctx->pref_v + cap * kv_dim;
++    ctx->pref_proj_out = ctx->pref_attn_out + cap * q_dim;
++    ctx->pref_ffn_out = ctx->pref_proj_out + cap * dim;
++    ctx->pref_gate = ctx->pref_ffn_out + cap * dim;
++    ctx->pref_gate_up = ctx->pref_gate + cap * intermediate;
++    ctx->pref_bytes = bytes;
++    ctx->pref_seq_cap = (int)cap;
+     return 0;
+ }
+
+@@ -305,6 +321,7 @@
      float scale = 1.0f / sqrtf((float)head_dim);
  
      for (int layer = 0; layer < cfg->dec_layers; layer++) {
@@ -436,7 +845,15 @@
  multi_safetensors_t *multi_safetensors_open(const char *model_dir);
 --- a/qwen_asr_safetensors.c
 +++ b/qwen_asr_safetensors.c
-@@ -62,6 +62,7 @@
+@@ -4,6 +4,7 @@
+  */
+
+ #include "qwen_asr_safetensors.h"
++#include "DictationModelMemory.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -62,6 +63,7 @@
      if (strcmp(s, "F16") == 0) return DTYPE_F16;
      if (strcmp(s, "BF16") == 0) return DTYPE_BF16;
      if (strcmp(s, "I32") == 0) return DTYPE_I32;
@@ -444,7 +861,7 @@
      if (strcmp(s, "I64") == 0) return DTYPE_I64;
      if (strcmp(s, "BOOL") == 0) return DTYPE_BOOL;
      return DTYPE_UNKNOWN;
-@@ -182,6 +183,9 @@
+@@ -182,6 +184,9 @@
          safetensor_t *t = &sf->tensors[sf->num_tensors];
          snprintf(t->name, sizeof(t->name), "%s", name);
          if (parse_tensor_entry(&p, t) != 0) return -1;
@@ -454,15 +871,17 @@
          sf->num_tensors++;
      }
      return 0;
-@@ -229,6 +233,7 @@
+@@ -229,6 +234,9 @@
  
  void safetensors_close(safetensors_file_t *sf) {
      if (!sf) return;
-+    for (int i = 0; i < sf->num_tensors; i++) free(sf->expanded[i]);
++    for (int i = 0; i < sf->num_tensors; i++) {
++        bridge_unmap_buffer(sf->expanded[i], sf->tensors[i].data_size * 4);
++    }
      if (sf->data) munmap(sf->data, sf->file_size);
      free(sf->path);
      free(sf->header_json);
-@@ -252,7 +257,10 @@
+@@ -252,7 +260,10 @@
      return result;
  }
  
@@ -473,7 +892,7 @@
      int64_t n = safetensor_numel(t);
      if (n <= 0) return NULL;
  
-@@ -383,8 +391,9 @@
+@@ -383,8 +394,9 @@
                                              safetensors_file_t **out_sf) {
      for (int s = 0; s < ms->num_shards; s++) {
          safetensors_file_t *sf = ms->shards[s];
@@ -484,3 +903,226 @@
                  if (out_sf) *out_sf = sf;
                  return &sf->tensors[i];
              }
+--- a/qwen_asr_kernels.h
++++ b/qwen_asr_kernels.h
+@@ -11,6 +11,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+
++int bridge_reserve_workspace(size_t floats);
++void bridge_bf16_to_f32(float *dst, const void *src, size_t n);
++void bridge_release_bf16_buffers(void);
++void bridge_linear_mapped(float *y, const float *x, const uint8_t *weight, const float *bias,
++                          int tokens, int in, int out);
++
+ /* ========================================================================
+  * Basic Operations
+  * ======================================================================== */
+--- a/qwen_asr_kernels.c
++++ b/qwen_asr_kernels.c
+@@ -4,6 +4,10 @@
+  */
+
+ #include "qwen_asr_kernels.h"
++#include "DictationModelMemory.h"
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
+ #include "qwen_asr_kernels_impl.h"
+ #include <math.h>
+ #include <string.h>
+@@ -229,25 +233,68 @@
+ }
+
+ /* Convert bf16 buffer to f32 buffer */
+-static void bf16_to_f32_buf(float *dst, const uint16_t *src, size_t n) {
+-    uint32_t *d = (uint32_t *)(void *)dst;
+-    for (size_t i = 0; i < n; i++)
+-        d[i] = ((uint32_t)src[i]) << 16;
++typedef struct {
++    float *dst;
++    const uint8_t *src;
++    size_t count;
++} bridge_bf16_copy_t;
++
++static void bridge_widen_part(int tid, int threads, void *arg) {
++    const bridge_bf16_copy_t *copy = arg;
++    size_t first = copy->count * tid / threads, end = copy->count * (tid + 1) / threads;
++    float *restrict dst = copy->dst;
++    const uint8_t *restrict src = copy->src;
++    /* Compact weights may begin at an odd address. BF16 widens exactly by shifting its bits. */
++    size_t i = first;
++#ifdef __ARM_NEON
++    for (; i + 8 <= end; i += 8) {
++        uint16x8_t bits = vreinterpretq_u16_u8(vld1q_u8(src + 2 * i));
++        vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bits), 16)));
++        vst1q_f32(dst + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bits), 16)));
++    }
++#endif
++    for (; i < end; i++) {
++        uint16_t bits;
++        memcpy(&bits, src + i * sizeof(bits), sizeof(bits));
++        uint32_t wide = (uint32_t)bits << 16;
++        memcpy(dst + i, &wide, sizeof(wide));
++    }
+ }
+
++void bridge_bf16_to_f32(float *dst, const void *src, size_t n) {
++    bridge_bf16_copy_t copy = { dst, src, n };
++    parallel_for(bridge_widen_part, &copy);
++}
++
+ /* Reusable scratch buffer for bf16->f32 conversion */
+ static float *bf16_scratch = NULL;
+ static size_t bf16_scratch_cap = 0;
+
+ static float *bf16_get_scratch(size_t n) {
+     if (n > bf16_scratch_cap) {
+-        free(bf16_scratch);
+-        bf16_scratch = (float *)malloc(n * sizeof(float));
+-        bf16_scratch_cap = bf16_scratch ? n : 0;
++        if (n > SIZE_MAX / sizeof(float)) return NULL;
++        float *next = bridge_map_buffer(n * sizeof(float));
++        if (!next) return NULL;
++        bridge_unmap_buffer(bf16_scratch, bf16_scratch_cap * sizeof(float));
++        bf16_scratch = next;
++        bf16_scratch_cap = n;
+     }
+     return bf16_scratch;
+ }
+
++int bridge_reserve_workspace(size_t floats) {
++    return bf16_get_scratch(floats) != NULL;
++}
++
++void bridge_linear_mapped(float *y, const float *x, const uint8_t *weight, const float *bias,
++                          int tokens, int in, int out) {
++    size_t n = (size_t)in * out;
++    float *scratch = bf16_get_scratch(n);
++    if (!scratch) return;
++    bridge_bf16_to_f32(scratch, weight, n);
++    qwen_linear(y, x, scratch, bias, tokens, in, out);
++}
++
+ typedef struct {
+     const uint16_t *src;
+     size_t n;
+@@ -261,6 +308,17 @@
+ static size_t bf16_cache_limit_bytes = 0;
+ static int bf16_cache_limit_init = 0;
+
++void bridge_release_bf16_buffers(void) {
++    bridge_unmap_buffer(bf16_scratch, bf16_scratch_cap * sizeof(float));
++    bf16_scratch = NULL;
++    bf16_scratch_cap = 0;
++    for (int i = 0; i < bf16_cache_len; i++) free(bf16_cache[i].dst_f32);
++    free(bf16_cache);
++    bf16_cache = NULL;
++    bf16_cache_len = bf16_cache_cap = 0;
++    bf16_cache_bytes = 0;
++}
++
+ static void bf16_cache_init_limit(void) {
+     if (bf16_cache_limit_init) return;
+     bf16_cache_limit_init = 1;
+@@ -297,7 +355,7 @@
+
+     float *dst = (float *)malloc(bytes);
+     if (!dst) return NULL;
+-    bf16_to_f32_buf(dst, src, n);
++    bridge_bf16_to_f32(dst, src, n);
+
+     if (bf16_cache_len == bf16_cache_cap) {
+         int new_cap = bf16_cache_cap > 0 ? bf16_cache_cap * 2 : 256;
+@@ -325,7 +383,7 @@
+
+     float *scratch = bf16_get_scratch(n);
+     if (!scratch) return NULL;
+-    bf16_to_f32_buf(scratch, src, n);
++    bridge_bf16_to_f32(scratch, src, n);
+     return scratch;
+ }
+
+@@ -573,16 +631,24 @@
+             for (int kj = 0; kj < kw; kj++) {
+                 int col_row = (ic * kh + ki) * kw + kj;
+                 float *col_ptr = cols + (size_t)col_row * col_len;
++                int first = 0, end = w_out;
++                while (first < end && first * stride - padding + kj < 0) first++;
++                while (end > first && (end - 1) * stride - padding + kj >= w_in) end--;
+                 for (int oh = 0; oh < h_out; oh++) {
+                     int ih = oh * stride - padding + ki;
+-                    for (int ow = 0; ow < w_out; ow++) {
+-                        int iw = ow * stride - padding + kj;
+-                        if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
+-                            col_ptr[oh * w_out + ow] = in[ic * h_in * w_in + ih * w_in + iw];
+-                        } else {
+-                            col_ptr[oh * w_out + ow] = 0.0f;
+-                        }
++                    float *row = col_ptr + oh * w_out;
++                    if (ih < 0 || ih >= h_in || first == end) {
++                        memset(row, 0, (size_t)w_out * sizeof(float));
++                        continue;
+                     }
++                    memset(row, 0, (size_t)first * sizeof(float));
++                    const float *src = in + (ic * h_in + ih) * w_in + (first * stride - padding + kj);
++                    if (stride == 2) {
++                        for (int i = 0; i < end - first; i++) row[first + i] = src[2 * i];
++                    } else {
++                        for (int i = 0; i < end - first; i++) row[first + i] = src[stride * i];
++                    }
++                    memset(row + end, 0, (size_t)(w_out - end) * sizeof(float));
+                 }
+             }
+         }
+@@ -598,7 +664,8 @@
+     int spatial_out = h_out * w_out;
+
+     /* im2col: input -> column matrix [patch_size, spatial_out] */
+-    float *cols = (float *)malloc((size_t)patch_size * spatial_out * sizeof(float));
++    float *cols = bf16_get_scratch((size_t)patch_size * spatial_out);
++    if (!cols) return;
+     im2col(in, cols, c_in, h_in, w_in, kh, kw, stride, padding, h_out, w_out);
+
+     /* GEMM: weight[c_out, patch_size] @ cols[patch_size, spatial_out] = out[c_out, spatial_out] */
+@@ -618,8 +685,6 @@
+         }
+     }
+ #endif
+-
+-    free(cols);
+
+     /* Add bias */
+     if (bias) {
+@@ -883,7 +948,7 @@
+     }
+ }
+
+-void qwen_gelu(float *x, int n) {
++static void gelu_range(float *x, int n) {
+     for (int i = 0; i < n; i++) {
+         float val = x[i];
+         float x3 = val * val * val;
+@@ -892,6 +957,22 @@
+     }
+ }
+
++typedef struct { float *x; int n; } gelu_task_t;
++
++static void gelu_worker(int tid, int threads, void *arg) {
++    gelu_task_t *task = arg;
++    int chunk = (task->n + threads - 1) / threads;
++    int start = tid * chunk;
++    int count = task->n - start;
++    if (count > 0) gelu_range(task->x + start, count < chunk ? count : chunk);
++}
++
++void qwen_gelu(float *x, int n) {
++    if (n < 65536) { gelu_range(x, n); return; }
++    gelu_task_t task = { x, n };
++    parallel_for(gelu_worker, &task);
++}
++
+ typedef struct {
+     float *out;
+     const float *gate_up;

@@ -1,0 +1,49 @@
+import AppKit
+
+final class DictationEditor: NSApplication {
+    lazy var field = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
+    lazy var window = NSWindow(contentRect: NSRect(x: -90_000, y: 0, width: 300, height: 140),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    lazy var board = NSPasteboard(name: .init(CommandLine.arguments[2]))
+
+    let table = NSTableView()
+    var focusMode = "field"
+    override func accessibilityApplicationFocusedUIElement() -> Any? {
+        if focusMode == "table" { return table }
+        if focusMode == "opaque" { return window }
+        return field
+    }
+    override func accessibilityFocusedWindow() -> Any? { window }
+    override func sendEvent(_ event: NSEvent) {
+        guard event.type == .keyDown else { super.sendEvent(event); return }
+        if event.keyCode == 9, event.modifierFlags.contains(.command) {
+            if let text = board.string(forType: .string) { field.insertText(text, replacementRange: field.selectedRange()) }
+        } else { field.keyDown(with: event) }
+    }
+}
+
+let editor = DictationEditor.shared as! DictationEditor
+editor.setActivationPolicy(.accessory)
+editor.field.isRichText = false
+editor.field.string = "前旧稿后"
+editor.window.contentView?.addSubview(editor.field)
+editor.window.makeFirstResponder(editor.field)
+editor.field.setSelectedRange(NSRange(location: 1, length: 2))
+editor.window.contentView?.addSubview(editor.table)
+let directory = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
+let command = directory.appendingPathComponent("command")
+let done = directory.appendingPathComponent("done")
+_ = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
+    guard let mode = try? String(contentsOf: command, encoding: .utf8) else { return }
+    try? FileManager.default.removeItem(at: command)
+    editor.focusMode = mode
+    if mode == "甲" || mode == "乙" {
+        editor.field.string = "前" + mode + "稿后"
+        editor.field.setSelectedRange(NSRange(location: 1, length: 2))
+    }
+    try? Data().write(to: done, options: .atomic)
+}
+DispatchQueue.main.async {
+    try! Data().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+}
+editor.run()

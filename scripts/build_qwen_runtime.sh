@@ -35,8 +35,44 @@ trap 'rm -rf "$native_build"' EXIT
 cp "${sources[@]}" "${headers[@]}" "$native_build/"
 cd "$native_build"
 patch -s -F 0 -p1 < "$root/Native/qwen-asr.patch"
+patch -s -F 0 -p1 < "$root/Native/qwen-performance.patch"
 xcrun clang -target arm64-apple-macosx14.0 -mcpu=apple-m1 -O3 -ffast-math -DUSE_BLAS -DACCELERATE_NEW_LAPACK -I"$root/Native" \
-    -dynamiclib -install_name @rpath/libQwenASR.dylib -framework Accelerate "${sources[@]}" \
+    -dynamiclib -install_name @rpath/libQwenASR.dylib -framework Accelerate "${sources[@]}" "$root/Native/DictationGPU.c" \
     -o "$app/Contents/Frameworks/libQwenASR.dylib"
+mlx="$root/.build/qwen-native/mlx-0.25.2"
+mkdir -p "$mlx"
+wheel="$mlx/mac14-arm64.whl"
+digest=c965289d64814005f85c4b121d5df00889a0ea5160883a62edb396b360bf5736
+if ! echo "$digest  $wheel" | shasum -a 256 -c --status 2>/dev/null; then
+    curl -qfsSL --proto '=https' --retry 2 --max-time 600 'https://files.pythonhosted.org/packages/a9/ab/cb2749c8cc5044501d0ef467bf787505652abbe2d54897915cc207c2425b/mlx-0.25.2-cp312-cp312-macosx_14_0_arm64.whl' -o "$native_build/mlx.whl"
+    echo "$digest  $native_build/mlx.whl" | shasum -a 256 -c --status
+    mv "$native_build/mlx.whl" "$wheel"
+fi
+unzip -q "$wheel" 'mlx/include/*' 'mlx/lib/libmlx.dylib' 'mlx-0.25.2.dist-info/licenses/LICENSE' -d "$native_build/sdk"
+sdk="$native_build/sdk/mlx"
+framework="$app/Contents/Frameworks/MLX.framework"
+version="$framework/Versions/A"
+mkdir -p "$version/Resources"
+cp "$sdk/lib/libmlx.dylib" "$version/MLX"
+# 发布包使用已经编译好的 GPU 程序，首次听写无需安装工具链或重新编译。
+gzip -dc "$root/Native/DictationKernels.metallib.gz" > "$version/Resources/mlx.metallib"
+echo "03e6fbe49e1ee207ede4aa518ccb2e9da6c3f29ff2f15b1b3b9021974bf119aa  $version/Resources/mlx.metallib" | shasum -a 256 -c --status
+ln -sfn A "$framework/Versions/Current"
+ln -sfn Versions/Current/MLX "$framework/MLX"
+ln -sfn Versions/Current/Resources "$framework/Resources"
+metadata="$version/Resources/Info.plist"
+plutil -create xml1 "$metadata"
+plutil -insert CFBundleIdentifier -string local.chromecastremote.mlx "$metadata"
+plutil -insert CFBundleExecutable -string MLX "$metadata"
+plutil -insert CFBundlePackageType -string FMWK "$metadata"
+plutil -insert CFBundleVersion -string 0.25.2 "$metadata"
+plutil -insert CFBundleShortVersionString -string 0.25.2 "$metadata"
+install_name_tool -id @rpath/MLX.framework/Versions/A/MLX "$version/MLX"
+xcrun strip -x "$version/MLX"
+codesign --force --sign - "$framework"
+cp "$native_build/sdk/mlx-0.25.2.dist-info/licenses/LICENSE" "$app/Contents/Resources/Licenses/MLX-MIT.txt"
+xcrun clang++ -std=c++17 -O3 -target arm64-apple-macosx14.0 -I"$sdk/include" "$root/Native/DictationGPU.cpp" \
+    -F"$app/Contents/Frameworks" -framework MLX -Wl,-rpath,@loader_path -dynamiclib -install_name @rpath/libDictationGPU.dylib \
+    -o "$app/Contents/Frameworks/libDictationGPU.dylib"
 cp "$cache/LICENSE" "$app/Contents/Resources/Licenses/qwen-asr-MIT.txt"
 cp "$cache/model-LICENSE" "$app/Contents/Resources/Licenses/Qwen3-ASR-Apache-2.0.txt"

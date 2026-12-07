@@ -50,9 +50,11 @@ enum QwenModel: String {
     static let fast = QwenModelStore(.fast)
     static let accurate = QwenModelStore(.accurate)
     nonisolated static let libraryURL = Bundle.main.privateFrameworksURL?.appendingPathComponent("libQwenASR.dylib")
+    nonisolated static var hasRuntime: Bool { libraryURL.map { FileManager.default.fileExists(atPath: $0.path) } == true }
     nonisolated static let repairMarker = ".needs-repair"
     nonisolated let directory: URL
-    @Published private(set) var installed: Bool
+    @Published private var lastAvailability: Bool
+    var installed: Bool { Self.hasFiles(in: directory, files: transfer.files) }
     @Published private(set) var phase: ModelDownloadPhase = .idle
     @Published private(set) var received = 0
     @Published private(set) var bytesPerSecond: Double?
@@ -60,10 +62,35 @@ enum QwenModel: String {
     private var download: Task<Void, Never>?
     private var generation = 0
     private var speedSample: (time: TimeInterval, bytes: Int)?
+    func refreshAvailability() {
+        let ready = Self.hasFiles(in: directory, files: transfer.files)
+        if lastAvailability != ready { lastAvailability = ready }
+    }
     var total: Int { transfer.total }
     var active: Bool { download != nil }
     var hasSavedDownload: Bool { FileManager.default.fileExists(atPath: transfer.work.path) }
     var needsRepair: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent(Self.repairMarker).path) }
+
+    static func store(for model: QwenModel) -> QwenModelStore { model == .accurate ? accurate : fast }
+
+    static func suggestedDownload(preferred: QwenModel, store: @MainActor (QwenModel) -> QwenModelStore) -> QwenModel? {
+        let models = [preferred, preferred.other]
+        guard !models.contains(where: { store($0).installed }) else { return nil }
+        return models.first { store($0).active }
+            ?? models.first { store($0).hasSavedDownload || store($0).needsRepair }
+            ?? preferred
+    }
+
+    var dictationActionTitle: String {
+        if active { return "查看下载进度" }
+        if installed { return "完成" }
+        if hasSavedDownload { return "继续下载" }
+        return needsRepair ? "修复本地模型" : "下载本地模型"
+    }
+
+    func downloadForDictation() {
+        if !active && !installed { install() }
+    }
 
     convenience init(_ model: QwenModel) {
         self.init(transfer: QwenModelDownload(directory: model.directory, files: model.files, sources: model.sources))
@@ -72,7 +99,7 @@ enum QwenModel: String {
     init(transfer: QwenModelDownload) {
         self.transfer = transfer
         directory = transfer.directory
-        installed = Self.hasFiles(in: directory, files: transfer.files)
+        lastAvailability = Self.hasFiles(in: directory, files: transfer.files)
         if hasSavedDownload {
             received = transfer.saved
             phase = .paused
@@ -152,12 +179,12 @@ enum QwenModel: String {
     private func finish(_ error: Error?, lock: FileHandle) {
         defer { try? lock.close() }
         let fm = FileManager.default
-        installed = Self.hasFiles(in: directory, files: transfer.files)
+        refreshAvailability()
         bytesPerSecond = nil
         speedSample = nil
         download = nil
         if let error {
-            try? fm.removeItem(at: transfer.automatic)
+            if !QwenModelDownload.isTransientNetworkError(error) { try? fm.removeItem(at: transfer.automatic) }
             received = transfer.saved
             phase = phase == .pausing || error is CancellationError ? .paused : .failed(Self.message(for: error))
         } else {
@@ -201,6 +228,43 @@ enum QwenModel: String {
     }
 }
 
+struct QwenVerifiedFiles {
+    private struct Stamp: Equatable {
+        let device: dev_t, inode: ino_t, size: off_t
+        let modified: time_t, modifiedNanos: Int, changed: time_t, changedNanos: Int
+        let expectedHash: String
+
+        init(_ url: URL, hash: String) throws {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+            expectedHash = hash
+        }
+    }
+
+    private var checked: [URL: Stamp] = [:]
+
+    mutating func verify(_ files: [QwenModelDownload.File], in directory: URL,
+                         digest: (URL) throws -> String = QwenModelStore.digest) throws {
+        for file in files {
+            let url = directory.appendingPathComponent(file.name)
+            let before = try Stamp(url, hash: file.sha)
+            guard before.size == file.size else { throw TransferError.integrity(file.name) }
+            if checked[url] == before { continue }
+            let actual = try digest(url)
+            guard try Stamp(url, hash: file.sha) == before else { throw CocoaError(.fileReadUnknown) }
+            guard actual == file.sha else { throw TransferError.integrity(file.name) }
+            checked[url] = before
+        }
+    }
+}
+
 final class QwenSpeech {
     private typealias Load = @convention(c) (UnsafePointer<CChar>) -> OpaquePointer?
     private typealias Decode = @convention(c) (OpaquePointer, UnsafePointer<Float>, Int32) -> UnsafeMutablePointer<CChar>?
@@ -215,36 +279,85 @@ final class QwenSpeech {
         var size = MemoryLayout.size(ofValue: cores)
         return sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, nil, 0) == 0 && cores >= 6 ? 6 : 4
     }()
-    private let queue = DispatchQueue(label: "ChromecastRemoteBridge.qwen", qos: .userInitiated)
+    // 原生库共用工作线程和计算缓冲区，模型切换、推理和释放必须依次执行。
+    private static let queue = DispatchQueue(label: "ChromecastRemoteBridge.qwen", qos: .userInitiated)
     private let libraryURL: URL
+    private let modelFiles: (QwenModel) -> (directory: URL, files: [QwenModelDownload.File])
     private var currentModel: QwenModel?
     private var library: UnsafeMutableRawPointer?
     private var context: OpaquePointer?
-    private var idleRelease: DispatchWorkItem?
-    private var verified = false
+    private var idleRelease: DispatchSourceTimer?
+    private let pressureSource: DispatchSourceMemoryPressure
+    private var lastUse = DispatchTime.now()
+    private var normalRetention: TimeInterval = 10
+    private var pressureLimit: TimeInterval = .infinity
+    private var previousPress: DispatchTime?
+    private var verifiedFiles = QwenVerifiedFiles()
 
-    init(libraryURL: URL) {
+    init(libraryURL: URL, modelFiles: @escaping (QwenModel) -> (directory: URL, files: [QwenModelDownload.File]) = { ($0.directory, $0.files) }) {
         self.libraryURL = libraryURL
+        self.modelFiles = modelFiles
+        pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+        pressureSource.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.handleMemoryPressure(self.pressureSource.data)
+        }
+        pressureSource.activate()
     }
 
-    func warmUp(_ model: QwenModel) {
-        queue.async { [self] in
-            idleRelease?.cancel()
-            _ = prepareContext(model)
+    deinit {
+        pressureSource.cancel()
+        idleRelease?.cancel()
+        if let release = takeRelease() { Self.queue.async(execute: release) }
+    }
+
+    func handleMemoryPressure(_ level: DispatchSource.MemoryPressureEvent) {
+        Self.queue.async { [self] in
+            if level.contains(.critical) { pressureLimit = 3 }
+            else if level.contains(.warning) { pressureLimit = 6 }
+            else { pressureLimit = .infinity }
             scheduleUnload()
         }
     }
 
+    func warmUp(_ model: QwenModel) {
+        Self.queue.async { [self] in
+            idleRelease?.cancel()
+            let now = DispatchTime.now()
+            normalRetention = context != nil && currentModel == model && previousPress != nil && now < lastUse + 10 ? 30 : 10
+            previousPress = now
+            _ = prepareContext(model)
+            lastUse = .now()
+            scheduleUnload()
+        }
+    }
+
+    func retry(_ samples: [Float], model: QwenModel, prompt: String) async -> SpeechOutput {
+        let progress = Progress(totalUnitCount: 1)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                transcribe(samples, model: model, prompt: prompt, preview: progress) { continuation.resume(returning: $0) }
+            }
+        } onCancel: { progress.cancel() }
+    }
+
     func transcribe(_ samples: [Float], model: QwenModel, terms: [String] = [], prompt: String? = nil, preview: Progress? = nil, completion: @escaping (SpeechOutput) -> Void) {
-        queue.async { [self] in
+        Self.queue.async { [self] in
             self.idleRelease?.cancel()
-            let result: SpeechOutput
-            if preview?.isCancelled == true { result = .failed("听写已取消") }
-            else if let error = prepareContext(model) {
-                if preview?.isCancelled != true, model.other.installed, prepareContext(model.other) == nil {
-                    result = decode(samples, terms: terms, prompt: prompt, preview: preview)
-                } else { result = .failed(error) }
-            } else { result = decode(samples, terms: terms, prompt: prompt, preview: preview) }
+            var result: SpeechOutput = .failed("听写已取消")
+            for candidate in [model, model.other] {
+                if preview?.isCancelled == true { result = .failed("听写已取消"); break }
+                if candidate != model {
+                    let files = modelFiles(candidate)
+                    guard QwenModelStore.hasFiles(in: files.directory, files: files.files) else { break }
+                }
+                if let error = prepareContext(candidate) { result = .failed(error) }
+                else { result = decode(samples, terms: terms, prompt: prompt, preview: preview) }
+                if preview?.isCancelled == true { result = .failed("听写已取消"); break }
+                if case .text = result { break }
+                unload()
+            }
+            lastUse = .now()
             scheduleUnload()
             DispatchQueue.main.async { completion(result) }
         }
@@ -252,32 +365,37 @@ final class QwenSpeech {
 
     private func scheduleUnload() {
         // 听写间隔较长时让出统一内存。连续发言复用已经加载的权重。
-        let idle = DispatchWorkItem { [weak self] in self?.unload() }
+        idleRelease?.cancel()
+        idleRelease = nil
+        guard context != nil else { return }
+        let deadline = lastUse + min(normalRetention, pressureLimit)
+        if deadline <= .now() { unload(); return }
+        let idle = DispatchSource.makeTimerSource(flags: .strict, queue: Self.queue)
+        idle.setEventHandler { [weak self] in self?.scheduleUnload() }
         idleRelease = idle
-        queue.asyncAfter(deadline: .now() + 90, execute: idle)
+        idle.schedule(deadline: deadline, leeway: .milliseconds(30))
+        idle.activate()
     }
 
     private func prepareContext(_ model: QwenModel) -> String? {
         if currentModel != model {
             unload()
-            verified = false
             currentModel = model
         }
         if context != nil { return nil }
-        let directory = model.directory
+        let (directory, files) = modelFiles(model)
         if library == nil { library = dlopen(libraryURL.path, RTLD_NOW | RTLD_LOCAL) }
         guard let library, let load = dlsym(library, "qwen_load"), let threads = dlsym(library, "qwen_set_threads"),
               dlsym(library, "qwen_transcribe_audio") != nil, dlsym(library, "qwen_free") != nil else {
             return "增强识别引擎无法加载"
         }
-        if !verified {
-            verified = model.files.allSatisfy { file in
-                (try? QwenModelStore.digest(directory.appendingPathComponent(file.name))) == file.sha
-            }
-            guard verified else {
-                try? Data().write(to: directory.appendingPathComponent(QwenModelStore.repairMarker), options: .atomic)
-                return "增强模型校验失败，请在偏好设置中修复"
-            }
+        do {
+            try verifiedFiles.verify(files, in: directory)
+        } catch TransferError.integrity {
+            try? Data().write(to: directory.appendingPathComponent(QwenModelStore.repairMarker), options: .atomic)
+            return "增强模型校验失败，请在偏好设置中修复"
+        } catch {
+            return "暂时无法读取增强模型，请重试"
         }
         unsafeBitCast(threads, to: SetThreads.self)(model == .accurate ? Self.accurateThreads : 4)
         context = directory.path.withCString { unsafeBitCast(load, to: Load.self)($0) }
@@ -321,9 +439,23 @@ final class QwenSpeech {
     }
 
     private func unload() {
-        if let context, let library, let release = dlsym(library, "qwen_free") {
-            unsafeBitCast(release, to: Release.self)(context)
-            self.context = nil
+        takeRelease()?.perform()
+    }
+
+    func discardContext() {
+        Self.queue.async { [self] in
+            idleRelease?.cancel()
+            idleRelease = nil
+            previousPress = nil
+            normalRetention = 10
+            unload()
         }
+    }
+
+    private func takeRelease() -> DispatchWorkItem? {
+        guard let context, let library, let symbol = dlsym(library, "qwen_free") else { return nil }
+        self.context = nil
+        let release = unsafeBitCast(symbol, to: Release.self)
+        return DispatchWorkItem { release(context) }
     }
 }

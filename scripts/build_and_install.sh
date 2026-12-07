@@ -76,7 +76,9 @@ sign_args=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != - && "$SIGN_IDENTITY" == "${RELEASE_SIGN_IDENTITY:-}" && -n "${RELEASE_SIGN_KEYCHAIN:-}" ]]; then
   sign_args+=(--options runtime --timestamp --keychain "$RELEASE_SIGN_KEYCHAIN")
 fi
-codesign "${sign_args[@]}" "$app_path/Contents/Frameworks/libQwenASR.dylib"
+for library in "$app_path"/Contents/Frameworks/MLX.framework "$app_path"/Contents/Frameworks/*.dylib; do
+  codesign "${sign_args[@]}" "$library"
+done
 codesign "${sign_args[@]}" "$app_path"
 codesign --verify --deep --strict "$app_path"
 
@@ -89,7 +91,7 @@ if [[ "${1:-}" == --notarize || "${1:-}" == --package ]]; then
   mkdir "${TMP_BUILD_DIR}/image"
   mv "$app_path" "${TMP_BUILD_DIR}/image/"
   ln -s /Applications "${TMP_BUILD_DIR}/image/Applications"
-  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "${TMP_BUILD_DIR}/image" -format UDZO "$image_path"
+  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "${TMP_BUILD_DIR}/image" -format ULMO "$image_path"
   if [[ "$1" == --package ]]; then
     hdiutil verify -quiet "$image_path"
     install -S -m 644 "$image_path" "${ROOT_DIR}/dist/${APP_NAME}-macOS-arm64.dmg"
@@ -116,12 +118,4 @@ if [[ "${1:-}" == --notarize || "${1:-}" == --package ]]; then
 fi
 
 echo "正在覆盖安装到 ${APP_BUNDLE}..."
-pkill -x "${APP_NAME}" || true
-sleep 0.5
-rm -rf "${APP_BUNDLE}"
-ditto "${TMP_BUILD_DIR}/${APP_NAME}.app" "${APP_BUNDLE}"
-
-echo "正在启动 ${APP_BUNDLE}..."
-open -a "${APP_BUNDLE}"
-sleep 1
-pgrep -fl "${APP_NAME}" || true
+xcrun swift "${ROOT_DIR}/scripts/install_app.swift" "$app_path" "$APP_BUNDLE"

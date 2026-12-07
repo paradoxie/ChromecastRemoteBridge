@@ -32,11 +32,40 @@ enum AppPaths {
             .appendingPathComponent("com.marzer.chromecast-remote-bridge.plist")
     }
 
-    static let appExecutablePath = "/Applications/ChromecastRemoteBridge.app/Contents/MacOS/ChromecastRemoteBridge"
+    static func acquireForwardingLock(at file: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("ChromecastRemoteBridge/forward.lock")) throws -> FileHandle {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = Darwin.open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EWOULDBLOCK) }
+        return handle
+    }
+
+    static func hasLoginItem(at url: URL = launchAgentURL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileWriteFileExists) }
+        return true
+    }
+
+    static func loginExecutable(in bundle: Bundle = .main) throws -> URL {
+        let location = bundle.bundleURL.resolvingSymlinksInPath()
+        guard location.pathExtension == "app", let executable = bundle.executableURL,
+              !location.pathComponents.contains("AppTranslocation"),
+              try location.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly != true else {
+            throw CocoaError(.fileWriteVolumeReadOnly)
+        }
+        return executable.resolvingSymlinksInPath()
+    }
 }
 
 final class BridgeLogger {
     static let shared = BridgeLogger()
+    static let maximumBytes = 1_048_576
     private let queue = DispatchQueue(label: "com.marzer.chromecast-remote-bridge.logger")
     private let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -49,160 +78,163 @@ final class BridgeLogger {
     }
 
     func log(_ message: String) {
-        let line = "[\(formatter.string(from: Date()))] \(message)\n"
+        let at = Date()
         queue.async {
-            let url = AppPaths.logURL
             try? FileManager.default.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
-            if let data = line.data(using: .utf8) {
-                if FileManager.default.fileExists(atPath: url.path) {
-                    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                       let size = attrs[.size] as? NSNumber,
-                       size.intValue > 1_048_576 {
-                        try? Data().write(to: url)
-                    }
-                    if let handle = try? FileHandle(forWritingTo: url) {
-                        handle.seekToEndOfFile()
-                        handle.write(data)
-                        try? handle.close()
-                    }
-                } else {
-                    try? data.write(to: url)
-                }
-            }
+            let line = "[\(self.formatter.string(from: at))] \(message)\n"
+            try? Self.append(Data(line.utf8), to: AppPaths.logURL)
         }
+    }
+
+    static func append(_ data: Data, to url: URL) throws {
+        guard data.count <= maximumBytes else { return }
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        guard flock(handle.fileDescriptor, LOCK_EX) == 0 else { return }
+        if try handle.seekToEnd() > UInt64(maximumBytes - data.count) {
+            try handle.truncate(atOffset: 0)
+            try handle.seek(toOffset: 0)
+        }
+        try handle.write(contentsOf: data)
     }
 }
 
 // MARK: - Keymap Configuration & Presets
 
 struct KeyMapping: Codable, Equatable {
-    let label: String
+    var label: String
     let type: String // "key" | "media" | "mode_toggle" | "none"
     let keyCode: UInt16?
     let modifiers: [String]?
     let mediaKey: String?
     let repeatable: Bool?
+
+    var shortcutTitle: String? {
+        switch type.lowercased() {
+        case "double_modifier": return modifiers?.first.map(KeymapStore.formatDoubleModifier)
+        case "key": return keyCode.map { KeymapStore.formatShortcut(keyCode: $0, modifiers: modifiers ?? []) }
+        default: return nil
+        }
+    }
 }
 
 struct ActionPreset: Identifiable {
     let id: Int
-    let title: String
-    let type: String
-    let keyCode: UInt16?
-    let modifiers: [String]?
-    let mediaKey: String?
-    let repeatable: Bool
+    let mapping: KeyMapping
+    var title: String { mapping.label }
 
-    func matches(_ mapping: KeyMapping) -> Bool {
-        guard mapping.type.lowercased() == type.lowercased() else { return false }
-        switch type {
-        case "key":
-            let lhsMods = Set((modifiers ?? []).map { $0.lowercased() })
-            let rhsMods = Set((mapping.modifiers ?? []).map { $0.lowercased() })
-            return mapping.keyCode == keyCode && lhsMods == rhsMods
-        case "double_modifier":
-            let lhsMods = Set((modifiers ?? []).map { $0.lowercased() })
-            let rhsMods = Set((mapping.modifiers ?? []).map { $0.lowercased() })
-            return lhsMods == rhsMods
-        case "media":
-            return mapping.mediaKey?.lowercased() == mediaKey?.lowercased()
-        case "mode_toggle", "remote_dictation", "none":
-            return true
-        default:
-            return false
+    init(_ id: Int, _ title: String, _ type: String, key: UInt16? = nil, modifiers: [String]? = nil,
+         media: String? = nil, repeats: Bool = false) {
+        self.id = id
+        mapping = KeyMapping(label: title, type: type, keyCode: key, modifiers: modifiers ?? (type == "key" ? [] : nil),
+                             mediaKey: media, repeatable: repeats)
+    }
+
+    func matches(_ other: KeyMapping) -> Bool {
+        guard other.type.lowercased() == mapping.type else { return false }
+        switch mapping.type {
+        case "key", "double_modifier":
+            let normalized = { (names: [String]?) in Set((names ?? []).map { $0.lowercased() }) }
+            return (mapping.type != "key" || other.keyCode == mapping.keyCode)
+                && normalized(other.modifiers) == normalized(mapping.modifiers)
+        case "media": return other.mediaKey?.lowercased() == mapping.mediaKey
+        case "mode_toggle", "remote_dictation", "none": return true
+        default: return false
         }
     }
 
     func makeMapping(label: String) -> KeyMapping {
-        KeyMapping(
-            label: label,
-            type: type,
-            keyCode: keyCode,
-            modifiers: modifiers,
-            mediaKey: mediaKey,
-            repeatable: repeatable
-        )
+        var result = mapping
+        result.label = label
+        return result
     }
 }
 
+struct RemoteKeySection: Identifiable {
+    typealias Key = (code: String, title: String, symbol: String, preset: Int, label: String)
+    let id: String
+    let title: String
+    let keys: [Key]
+}
+
 enum KeymapStore {
-    static let orderedKeys: [(code: String, defaultLabel: String)] = [
-        ("0x0042", "上方向键"),
-        ("0x0043", "下方向键"),
-        ("0x0044", "左方向键"),
-        ("0x0045", "右方向键"),
-        ("0x0041", "确认键 (OK)"),
-        ("0x0224", "返回键"),
-        ("0x0223", "主页键"),
-        ("0x00E9", "音量加"),
-        ("0x00EA", "音量减"),
-        ("0x00E2", "静音键"),
-        ("0x0077", "YouTube 键"),
-        ("0x0078", "Netflix 键"),
-        ("0x0189", "信号源键"),
-        ("0x019E", "电源键"),
-        ("voice", "语音控制键")
+    static let sections = [
+        RemoteKeySection(id: "nav", title: "方向与导航", keys: [
+            ("0x0042", "上方向键", "arrow.up", 0, "上方向键"),
+            ("0x0043", "下方向键", "arrow.down", 1, "下方向键"),
+            ("0x0044", "左方向键", "arrow.left", 2, "左方向键"),
+            ("0x0045", "右方向键", "arrow.right", 3, "右方向键"),
+            ("0x0041", "确认键 (OK)", "checkmark.circle", 4, "确认 OK"),
+            ("0x0224", "返回键", "arrow.uturn.backward", 5, "返回 Back"),
+            ("0x0223", "主页键", "house", 6, "主页 Home")
+        ]),
+        RemoteKeySection(id: "media", title: "音量与媒体", keys: [
+            ("0x00E9", "音量加", "speaker.wave.3", 7, "音量 +"),
+            ("0x00EA", "音量减", "speaker.wave.1", 8, "音量 -"),
+            ("0x00E2", "静音键", "speaker.slash", 9, "静音"),
+            ("0x0077", "YouTube 键", "play.rectangle", 10, "YouTube (播放/暂停)"),
+            ("0x0078", "Netflix 键", "forward.end", 11, "Netflix (下一曲)")
+        ]),
+        RemoteKeySection(id: "system", title: "系统与语音", keys: [
+            ("0x0189", "信号源键", "computermouse", 17, "信号源 Input 键"),
+            ("0x019E", "电源键", "power", 15, "开关机键"),
+            ("voice", "语音控制键", "mic.fill", 23, "语音键 (遥控器听写)")
+        ])
     ]
+    private static let keys = sections.flatMap(\.keys)
+    static func keyLabel(for code: String) -> String { keys.first { $0.code == code }?.title ?? code }
 
     static let presets: [ActionPreset] = [
-        ActionPreset(id: 0, title: "上方向键", type: "key", keyCode: 126, modifiers: [], mediaKey: nil, repeatable: true),
-        ActionPreset(id: 1, title: "下方向键", type: "key", keyCode: 125, modifiers: [], mediaKey: nil, repeatable: true),
-        ActionPreset(id: 2, title: "左方向键", type: "key", keyCode: 123, modifiers: [], mediaKey: nil, repeatable: true),
-        ActionPreset(id: 3, title: "右方向键", type: "key", keyCode: 124, modifiers: [], mediaKey: nil, repeatable: true),
-        ActionPreset(id: 4, title: "回车确认 (Return)", type: "key", keyCode: 36, modifiers: [], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 5, title: "返回 / 退出 (Esc)", type: "key", keyCode: 53, modifiers: [], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 6, title: "空格键 (Space)", type: "key", keyCode: 49, modifiers: [], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 7, title: "调高系统音量", type: "media", keyCode: nil, modifiers: nil, mediaKey: "volume_up", repeatable: true),
-        ActionPreset(id: 8, title: "调低系统音量", type: "media", keyCode: nil, modifiers: nil, mediaKey: "volume_down", repeatable: true),
-        ActionPreset(id: 9, title: "系统静音", type: "media", keyCode: nil, modifiers: nil, mediaKey: "mute", repeatable: false),
-        ActionPreset(id: 10, title: "播放 / 暂停", type: "media", keyCode: nil, modifiers: nil, mediaKey: "play_pause", repeatable: false),
-        ActionPreset(id: 11, title: "下一曲", type: "media", keyCode: nil, modifiers: nil, mediaKey: "next", repeatable: false),
-        ActionPreset(id: 12, title: "上一曲", type: "media", keyCode: nil, modifiers: nil, mediaKey: "previous", repeatable: false),
-        ActionPreset(id: 13, title: "聚焦搜索 (⌘ Space)", type: "key", keyCode: 49, modifiers: ["command"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 14, title: "调度中心 (⌃ ↑)", type: "key", keyCode: 126, modifiers: ["control"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 15, title: "锁定屏幕 (⌃ ⌘ Q)", type: "key", keyCode: 12, modifiers: ["control", "command"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 18, title: "双击 ⌥ Option（输入法语音）", type: "double_modifier", keyCode: nil, modifiers: ["option"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 19, title: "双击 ⌘ Command", type: "double_modifier", keyCode: nil, modifiers: ["command"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 20, title: "双击 ⌃ Control", type: "double_modifier", keyCode: nil, modifiers: ["control"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 21, title: "双击 ⇧ Shift", type: "double_modifier", keyCode: nil, modifiers: ["shift"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 22, title: "双击 fn", type: "double_modifier", keyCode: nil, modifiers: ["function"], mediaKey: nil, repeatable: false),
-        ActionPreset(id: 23, title: "遥控器麦克风语音输入", type: "remote_dictation", keyCode: nil, modifiers: nil, mediaKey: nil, repeatable: false),
-        ActionPreset(id: 17, title: "切换飞鼠模式", type: "mode_toggle", keyCode: nil, modifiers: nil, mediaKey: "mouse_mode", repeatable: false),
-        ActionPreset(id: 16, title: "不响应此按键", type: "none", keyCode: nil, modifiers: nil, mediaKey: nil, repeatable: false)
+        .init(0, "上方向键", "key", key: 126, repeats: true),
+        .init(1, "下方向键", "key", key: 125, repeats: true),
+        .init(2, "左方向键", "key", key: 123, repeats: true),
+        .init(3, "右方向键", "key", key: 124, repeats: true),
+        .init(4, "回车确认 (Return)", "key", key: 36),
+        .init(5, "返回 / 退出 (Esc)", "key", key: 53),
+        .init(6, "空格键 (Space)", "key", key: 49),
+        .init(7, "调高系统音量", "media", media: "volume_up", repeats: true),
+        .init(8, "调低系统音量", "media", media: "volume_down", repeats: true),
+        .init(9, "系统静音", "media", media: "mute"),
+        .init(10, "播放 / 暂停", "media", media: "play_pause"),
+        .init(11, "下一曲", "media", media: "next"),
+        .init(12, "上一曲", "media", media: "previous"),
+        .init(13, "聚焦搜索 (⌘ Space)", "key", key: 49, modifiers: ["command"]),
+        .init(14, "调度中心 (⌃ ↑)", "key", key: 126, modifiers: ["control"]),
+        .init(15, "锁定屏幕 (⌃ ⌘ Q)", "key", key: 12, modifiers: ["control", "command"]),
+        .init(18, "双击 ⌥ Option（输入法语音）", "double_modifier", modifiers: ["option"]),
+        .init(19, "双击 ⌘ Command", "double_modifier", modifiers: ["command"]),
+        .init(20, "双击 ⌃ Control", "double_modifier", modifiers: ["control"]),
+        .init(21, "双击 ⇧ Shift", "double_modifier", modifiers: ["shift"]),
+        .init(22, "双击 fn", "double_modifier", modifiers: ["function"]),
+        .init(23, "遥控器麦克风语音输入", "remote_dictation"),
+        .init(17, "切换飞鼠模式", "mode_toggle", media: "mouse_mode"),
+        .init(16, "不响应此按键", "none")
     ]
 
-    static let defaultMappings: [String: KeyMapping] = [
-        "0x0042": KeyMapping(label: "上方向键", type: "key", keyCode: 126, modifiers: [], mediaKey: nil, repeatable: true),
-        "0x0043": KeyMapping(label: "下方向键", type: "key", keyCode: 125, modifiers: [], mediaKey: nil, repeatable: true),
-        "0x0044": KeyMapping(label: "左方向键", type: "key", keyCode: 123, modifiers: [], mediaKey: nil, repeatable: true),
-        "0x0045": KeyMapping(label: "右方向键", type: "key", keyCode: 124, modifiers: [], mediaKey: nil, repeatable: true),
-        "0x0041": KeyMapping(label: "确认 OK", type: "key", keyCode: 36, modifiers: [], mediaKey: nil, repeatable: false),
-        "0x0224": KeyMapping(label: "返回 Back", type: "key", keyCode: 53, modifiers: [], mediaKey: nil, repeatable: false),
-        "0x0223": KeyMapping(label: "主页 Home", type: "key", keyCode: 49, modifiers: [], mediaKey: nil, repeatable: false),
-        "0x00E9": KeyMapping(label: "音量 +", type: "media", keyCode: nil, modifiers: nil, mediaKey: "volume_up", repeatable: true),
-        "0x00EA": KeyMapping(label: "音量 -", type: "media", keyCode: nil, modifiers: nil, mediaKey: "volume_down", repeatable: true),
-        "0x00E2": KeyMapping(label: "静音", type: "media", keyCode: nil, modifiers: nil, mediaKey: "mute", repeatable: false),
-        "0x0077": KeyMapping(label: "YouTube (播放/暂停)", type: "media", keyCode: nil, modifiers: nil, mediaKey: "play_pause", repeatable: false),
-        "0x0078": KeyMapping(label: "Netflix (下一曲)", type: "media", keyCode: nil, modifiers: nil, mediaKey: "next", repeatable: false),
-        "0x0189": KeyMapping(label: "信号源 Input 键", type: "mode_toggle", keyCode: nil, modifiers: nil, mediaKey: "mouse_mode", repeatable: false),
-        "0x019E": KeyMapping(label: "开关机键", type: "key", keyCode: 12, modifiers: ["control", "command"], mediaKey: nil, repeatable: false),
-        "voice": KeyMapping(label: "语音键 (遥控器听写)", type: "remote_dictation", keyCode: nil, modifiers: nil, mediaKey: nil, repeatable: false)
-    ]
+    static let defaultMappings: [String: KeyMapping] = {
+        let byID = Dictionary(uniqueKeysWithValues: presets.map { ($0.id, $0) })
+        return Dictionary(uniqueKeysWithValues: keys.map { ($0.code, byID[$0.preset]!.makeMapping(label: $0.label)) })
+    }()
+
+    private(set) static var loadWarning: String?
 
     static func loadOrCreate() -> [String: KeyMapping] {
+        loadWarning = nil
         try? FileManager.default.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
         let url = AppPaths.keymapURL
         if FileManager.default.fileExists(atPath: url.path) {
             do {
                 let data = try Data(contentsOf: url)
-                let decoded = try JSONDecoder().decode([String: KeyMapping].self, from: data)
-                var normalized = normalizeKeys(decoded)
-                var changed = false
-
-                for (code, defaultMapping) in defaultMappings where normalized[code] == nil {
-                    normalized[code] = defaultMapping
-                    changed = true
+                let decoded = try parse(data)
+                let saved = decoded.mappings
+                if !decoded.issues.isEmpty {
+                    let warning = "按键配置需检查 " + decoded.issues.joined(separator: "、")
+                    loadWarning = warning
+                    BridgeLogger.shared.log(warning)
                 }
+                var normalized = defaultMappings.merging(saved) { _, custom in custom }
 
                 // 若 0x0189 仍为旧默认「上一曲」，自动升级为「切换鼠标模式（飞鼠）」
                 if let inputMapping = normalized["0x0189"],
@@ -210,88 +242,112 @@ enum KeymapStore {
                    inputMapping.mediaKey == "previous",
                    inputMapping.label.contains("信号源 Input") {
                     normalized["0x0189"] = defaultMappings["0x0189"]
-                    changed = true
                 }
 
-                if changed {
-                    save(normalized)
+                if decoded.issues.isEmpty, normalized != saved {
+                    do { try save(normalized) }
+                    catch { loadWarning = "按键配置已载入，升级未保存 · " + error.localizedDescription }
                 }
                 return normalized
             } catch {
-                BridgeLogger.shared.log("读取 keymap.json 失败，使用内置默认映射: \(error.localizedDescription)")
+                let warning = "读取按键配置失败 · " + error.localizedDescription
+                loadWarning = warning
+                BridgeLogger.shared.log(warning)
                 return defaultMappings
             }
         }
 
-        save(defaultMappings)
-        BridgeLogger.shared.log("已生成默认 keymap.json: \(url.path)")
+        do {
+            try save(defaultMappings)
+            BridgeLogger.shared.log("已生成默认 keymap.json: \(url.path)")
+        } catch { loadWarning = "默认按键配置未保存 · " + error.localizedDescription }
         return defaultMappings
     }
 
-    static func save(_ mappings: [String: KeyMapping]) {
-        try? FileManager.default.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
+    static func save(_ mappings: [String: KeyMapping], at url: URL = AppPaths.keymapURL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(mappings) {
-            try? data.write(to: AppPaths.keymapURL, options: .atomic)
-        }
+        try encoder.encode(mappings).write(to: url, options: .atomic)
     }
 
-    private static func normalizeKeys(_ raw: [String: KeyMapping]) -> [String: KeyMapping] {
-        var result: [String: KeyMapping] = [:]
-        for (k, v) in raw {
-            if k.lowercased().hasPrefix("0x"),
-               let val = UInt16(k.dropFirst(2), radix: 16) {
-                result[String(format: "0x%04X", val)] = v
-            } else {
-                result[k.lowercased()] = v
+    static func saveMapping(_ mapping: KeyMapping, for code: String, at url: URL = AppPaths.keymapURL) throws {
+        var raw: [String: Any]
+        if FileManager.default.fileExists(atPath: url.path) {
+            raw = try dictionary(Data(contentsOf: url))
+        } else { raw = try dictionary(JSONEncoder().encode(defaultMappings)) }
+        let key = canonical(code)
+        for alias in Array(raw.keys) where canonical(alias) == key { raw.removeValue(forKey: alias) }
+        raw[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(mapping))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: raw, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .atomic)
+    }
+
+    private static func dictionary(_ data: Data) throws -> [String: Any] {
+        guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CocoaError(.coderReadCorrupt) }
+        return raw
+    }
+
+    private static func canonical(_ raw: String) -> String {
+        if raw.lowercased().hasPrefix("0x"), let value = UInt16(raw.dropFirst(2), radix: 16) { return String(format: "0x%04X", value) }
+        return raw.lowercased()
+    }
+
+    static func parse(_ data: Data) throws -> (mappings: [String: KeyMapping], issues: [String]) {
+        let raw = try dictionary(data)
+        var result: [String: KeyMapping] = [:], issues = Set<String>()
+        for spelling in raw.keys.sorted() {
+            let key = canonical(spelling)
+            guard let entry = raw[spelling] as? [String: Any],
+                  let encoded = try? JSONSerialization.data(withJSONObject: entry),
+                  let mapping = try? JSONDecoder().decode(KeyMapping.self, from: encoded) else {
+                issues.insert(key)
+                continue
             }
+            if result[key] != nil {
+                issues.insert(key)
+                if spelling != key { continue }
+            }
+            result[key] = mapping
         }
-        return result
+        return (result, issues.sorted())
     }
 
-    static func formatShortcut(keyCode: UInt16, modifiers: [String]) -> String {
-        var symbols: [String] = []
-        let lowerMods = Set(modifiers.map { $0.lowercased() })
-        if lowerMods.contains("function") || lowerMods.contains("fn") { symbols.append("fn") }
-        if lowerMods.contains("control") || lowerMods.contains("ctrl") { symbols.append("⌃") }
-        if lowerMods.contains("option") || lowerMods.contains("alt") { symbols.append("⌥") }
-        if lowerMods.contains("shift") { symbols.append("⇧") }
-        if lowerMods.contains("command") || lowerMods.contains("cmd") { symbols.append("⌘") }
-        symbols.append(keyName(for: keyCode))
-        return symbols.joined(separator: " ")
+    fileprivate typealias Modifier = (name: String, alias: String?, symbol: String, flag: NSEvent.ModifierFlags,
+                                      keyCode: UInt16, deviceBits: UInt64)
+    private static let modifiers: [Modifier] = [
+        ("function", "fn", "fn", .function, 63, 0), ("control", "ctrl", "⌃", .control, 59, 0x01),
+        ("option", "alt", "⌥", .option, 58, 0x20), ("shift", nil, "⇧", .shift, 56, 0x02),
+        ("command", "cmd", "⌘", .command, 55, 0x08)
+    ]
+
+    fileprivate static func modifier(named input: String) -> Modifier? {
+        let name = input.lowercased()
+        return modifiers.first { $0.name == name || $0.alias == name }
     }
 
-    static func formatDoubleModifier(_ modifier: String) -> String {
-        switch modifier.lowercased() {
-        case "command", "cmd": return "双击 ⌘ Command"
-        case "option", "alt": return "双击 ⌥ Option"
-        case "control", "ctrl": return "双击 ⌃ Control"
-        case "shift": return "双击 ⇧ Shift"
-        case "function", "fn": return "双击 fn"
-        default: return "双击 \(modifier)"
-        }
+    fileprivate static func chordFlags(_ names: [String]) -> NSEvent.ModifierFlags {
+        names.compactMap(modifier(named:)).reduce(into: NSEvent.ModifierFlags()) { $0.insert($1.flag) }.subtracting(.function)
+    }
+
+    static func formatShortcut(keyCode: UInt16, modifiers names: [String]) -> String {
+        let present = Set(names.compactMap { modifier(named: $0)?.name })
+        let symbols = modifiers.filter { present.contains($0.name) }.map(\.symbol)
+        return (symbols + [keyName(for: keyCode)]).joined(separator: " ")
+    }
+
+    static func formatDoubleModifier(_ name: String) -> String {
+        guard let mod = modifier(named: name) else { return "双击 \(name)" }
+        return mod.flag == .function ? "双击 fn" : "双击 \(mod.symbol) \(mod.name.capitalized)"
     }
 
     static func singleModifierName(from flags: NSEvent.ModifierFlags) -> String? {
         let relevant = flags.intersection([.command, .option, .control, .shift, .function])
-        switch relevant {
-        case .command: return "command"
-        case .option: return "option"
-        case .control: return "control"
-        case .shift: return "shift"
-        case .function: return "function"
-        default: return nil
-        }
+        return modifiers.first { $0.flag == relevant }?.name
     }
 
     static func modifierNames(from flags: NSEvent.ModifierFlags) -> [String] {
-        var result: [String] = []
-        if flags.contains(.control) { result.append("control") }
-        if flags.contains(.option) { result.append("option") }
-        if flags.contains(.shift) { result.append("shift") }
-        if flags.contains(.command) { result.append("command") }
-        return result
+        modifiers.filter { $0.flag != .function && flags.contains($0.flag) }.map(\.name)
     }
 
     static func keyName(for keyCode: UInt16) -> String {
@@ -315,8 +371,10 @@ enum KeymapStore {
 
 // MARK: - System Event Poster
 
-enum DictationDelivery {
+enum DictationDelivery: Equatable {
     case confirmed, dispatched, unconfirmed
+    case interrupted(remaining: String)
+    case needsCaret
 }
 
 enum SystemEventPoster {
@@ -337,135 +395,201 @@ enum SystemEventPoster {
         return AXIsProcessTrusted() && CGPreflightPostEventAccess()
     }
 
-    static func perform(_ mapping: KeyMapping) {
+    @discardableResult static func perform(_ mapping: KeyMapping) -> Bool {
         switch mapping.type.lowercased() {
         case "key":
-            guard let keyCode = mapping.keyCode else { return }
+            guard let keyCode = mapping.keyCode else { return false }
             postKey(keyCode: keyCode, modifierNames: mapping.modifiers ?? [])
         case "double_modifier":
-            guard let modName = mapping.modifiers?.first else { return }
+            guard let modName = mapping.modifiers?.first, KeymapStore.modifier(named: modName) != nil else { return false }
             postDoubleModifier(modName)
         case "media":
             guard let mediaName = mapping.mediaKey?.lowercased(),
-                  let keyType = mediaKeyCodes[mediaName] else { return }
+                  let keyType = mediaKeyCodes[mediaName] else { return false }
             postMediaKey(keyType)
-        case "mode_toggle", "none":
-            break
-        default:
-            break
+        default: return false
         }
+        return true
     }
 
     static func postMuteTest() {
         postMediaKey(7)
     }
 
-    @MainActor static func pasteText(_ text: String, replacing insertion: DictationTarget.Insertion? = nil,
-                                     continuing previous: DictationTarget.Insertion? = nil,
-                                     pasteboard: NSPasteboard = .general, onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil,
-                                     frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+    @MainActor static func pasteText(_ text: String, to destination: DictationTarget.Destination? = nil,
+                                     replacing insertion: DictationTarget.Insertion? = nil,
+                                     after previous: DictationTarget.Insertion? = nil, joinClauses: Bool = false,
+                                     onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil,
                                      while isCurrent: () -> Bool) async -> DictationDelivery {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isCurrent(), !Task.isCancelled,
               isAccessibilityTrusted(), !IsSecureEventInputEnabled() else { return .unconfirmed }
 
-        guard let target = insertion?.target ?? DictationTarget.capture(frontmostPID: frontmostPID) else { return .unconfirmed }
-        let field = target.focusedField()
-        if let insertion {
-            guard let field, insertion.selectOriginal(in: field) else { return .unconfirmed }
+        guard let target = insertion?.target ?? destination?.target else { return .unconfirmed }
+        if insertion == nil, destination?.isCurrent(after: previous) != true {
+            return target.allowsExplicitTyping ? .needsCaret : .unconfirmed
         }
-        let before = field.flatMap { DictationTarget.position(in: $0, checkPlaceholder: insertion == nil) }
-        if let insertion, before?.location != insertion.location || before?.length != insertion.original.utf16.count { return .unconfirmed }
-
-        let addComma = insertion == nil && previous.map {
-            $0.ends(in: field, at: before) && DictationPunctuation.needsComma(after: $0.original, before: text)
-        } == true
-        let input = addComma ? "，" + text : text
+        guard let field = target.focusedField(),
+              var before = DictationTarget.position(in: field, checkPlaceholder: insertion == nil) else { return .unconfirmed }
+        if let insertion, !insertion.canReplace { return .unconfirmed }
+        var separator = ""
+        if joinClauses, insertion == nil, let previous, previous.ends(in: field, at: before) {
+            separator = DictationPunctuation.separator(after: previous.original, before: text)
+        }
+        let input = separator + text
         // 旧版借助下面的快捷键输入，恢复剪贴板时可能覆盖其他应用刚复制的内容。
-        let transfer = DictationPasteboard.prepare(input, on: pasteboard)
-        defer { transfer?.restore() }
-        guard isCurrent(), !Task.isCancelled, !addComma || previous?.canReplace == true else { return .unconfirmed }
+        // Cmd + V
+        // 保密或尚未兑现的剪贴板内容必须原样保留。
+        let atomic = !DictationTarget.isWebEditor(field) && DictationTarget.canReplaceSelection(in: field)
+        let canType = input.allSatisfy { $0.utf16.count <= unicodeEventLimit } && input.unicodeScalars.allSatisfy {
+            $0.properties.generalCategory != .control || ($0 == "\n" && DictationTarget.isMultiline(field))
+        }
+        guard atomic || (canType && DictationTarget.supportsRangeReadback(field)) else {
+            return insertion == nil && canType && target.allowsExplicitTyping ? .needsCaret : .unconfirmed
+        }
+        var selectedOriginal = false, dispatched = false
+        defer {
+            if selectedOriginal, !dispatched { insertion?.restoreCaretIfSelected(in: field) }
+        }
+        if let insertion {
+            guard await insertion.selectOriginal(in: field, while: isCurrent) else { return .unconfirmed }
+            selectedOriginal = true
+            guard let selection = DictationTarget.position(in: field), selection.location == insertion.location,
+                  selection.length == insertion.length else { return .unconfirmed }
+            before = selection
+        }
+        let activity = target.activity()
+        func stillFocused() -> Bool {
+            isCurrent() && !Task.isCancelled && target.activity() == activity && target.hasFocus(field)
+        }
+        guard stillFocused(), insertion != nil || destination?.isCurrent(after: previous) == true,
+              let selection = DictationTarget.position(in: field),
+              selection.location == before.location, selection.length == before.length, selection.count == before.count else { return .unconfirmed }
 
+        let prior = DictationTarget.Context(field, before)
+        func contentChanged() -> Bool {
+            guard before.count == nil else { return false }
+            guard let now = DictationTarget.position(in: field) else { return false }
+            let originalRange = DictationTarget.Position(location: before.location, length: before.length, count: now.count)
+            return DictationTarget.Context(field, originalRange).changed(from: prior)
+        }
         // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
-        if let transfer {
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false),
-                  isCurrent(), target.acceptsKeyboardInput, transfer.ownsContents,
-                  insertion == nil || insertion?.target.focusedField() != nil else { return .unconfirmed }
-            // Cmd + V
-            for event in [down, up] {
-                event.flags = .maskCommand
-                event.postToPid(target.pid)
-            }
+        if atomic {
+            guard stillFocused() else { return .unconfirmed }
+            let status = DictationTarget.replaceSelection(in: field, with: input)
+            guard status == .success || status == .cannotComplete else { return .unconfirmed }
+            dispatched = true
         } else {
-            // 保密或尚未兑现的剪贴板内容必须原样保留。
-            for (index, character) in input.enumerated() {
-                if index.isMultiple(of: 12) {
-                    if index > 0 { try? await Task.sleep(for: .milliseconds(12)) }
-                    guard isCurrent(), !Task.isCancelled, target.acceptsKeyboardInput else { return .unconfirmed }
-                }
-                guard let events = unicodeEvents(for: String(character)) else { return .unconfirmed }
+            var index = input.startIndex, batchBefore = before
+            var batchContext = prior
+            var replaced = insertion?.original.utf16.count
+            while index != input.endIndex {
+                let batchStart = index
+                let end = unicodeBatchEnd(in: input, from: index)
+                let chunk = String(input[index..<end])
+                guard stillFocused(), let live = DictationTarget.position(in: field), live.location == batchBefore.location,
+                      live.length == batchBefore.length, live.count == batchBefore.count,
+                      DictationTarget.Context(field, live) == batchContext else { return .interrupted(remaining: String(input[index...])) }
+                guard let events = unicodeEvents(forText: chunk == "\n" ? "\r" : chunk) else { return .unconfirmed }
+                dispatched = true
                 for event in events { event.postToPid(target.pid) }
+                index = end
+                if index < input.endIndex {
+                    let deadline = ContinuousClock.now + .milliseconds(500)
+                    var progressed = false
+                    repeat {
+                        guard stillFocused(), let caret = DictationTarget.position(in: field) else { break }
+                        if caret.length == 0,
+                           DictationTarget.containsInsertedText(chunk, in: field, from: batchBefore, changedDuringInput: contentChanged(), replacedLength: replaced),
+                           let receipt = target.insertion(of: chunk, from: batchBefore, in: field) {
+                            batchBefore = receipt.after
+                            batchContext = receipt.context
+                            replaced = nil
+                            progressed = true
+                            break
+                        }
+                        if caret.length != 0, caret != batchBefore { break }
+                        try? await Task.sleep(for: .milliseconds(8))
+                    } while ContinuousClock.now < deadline
+                    if !progressed {
+                        let applied = target.hasFocus(field) && DictationTarget.containsInsertedText(
+                            chunk, in: field, from: batchBefore, changedDuringInput: contentChanged(), replacedLength: replaced)
+                        return .interrupted(remaining: String(input[(applied ? index : batchStart)...]))
+                    }
+                }
             }
         }
 
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(2)
         var confirmation = DictationTarget.Confirmation()
-        var readAt: ContinuousClock.Instant?
-        while clock.now < deadline {
-            guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
-            if let field, let before, target.focusedField() != nil {
-                let matches = DictationTarget.containsInsertedText(input, in: field, from: before, changedDuringInput: false)
-                if confirmation.observe(matches, at: clock.now) {
-                    if let onConfirmed, let receipt = target.insertion(of: text, afterPrefixOfLength: addComma ? 1 : 0, from: before, in: field) { onConfirmed(receipt) }
-                    return .confirmed
-                }
-            } else {
-                if transfer == nil { return .unconfirmed }
-                if transfer?.wasRead == true {
-                    if let readAt, clock.now - readAt >= .milliseconds(180) { return .dispatched }
-                    if readAt == nil { readAt = clock.now }
-                }
+        repeat {
+            guard stillFocused() else { return .unconfirmed }
+            let matches = DictationTarget.containsInsertedText(input, in: field, from: before, changedDuringInput: contentChanged(), replacedLength: insertion?.original.utf16.count)
+            if confirmation.observe(matches, at: .now) {
+                if let receipt = target.insertion(of: text, afterPrefixOfLength: separator.utf16.count, from: before, in: field) { onConfirmed?(receipt) }
+                return .confirmed
             }
-            if transfer?.ownsContents == false { return .unconfirmed }
             try? await Task.sleep(for: .milliseconds(35))
-        }
-        return transfer?.wasRead == true ? .dispatched : .unconfirmed
+        } while ContinuousClock.now < deadline
+        return .unconfirmed
     }
 
-    static func unicodeEvents(for text: String) -> [CGEvent]? {
-        let units = Array(text.utf16)
-        var events: [CGEvent] = []
-        var start = 0
-        while start < units.count {
-            var end = min(start + 20, units.count)
-            if end < units.count, (0xDC00...0xDFFF).contains(units[end]) { end -= 1 }
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return nil }
-            units.withUnsafeBufferPointer { buffer in
-                for event in [down, up] {
-                    event.flags = []
-                    event.keyboardSetUnicodeString(stringLength: end - start, unicodeString: buffer.baseAddress! + start)
-                }
-            }
-            events.append(contentsOf: [down, up])
-            start = end
+    @MainActor static func typeAtChosenCaret(_ text: String, to destination: DictationTarget.Destination?,
+                                             while isCurrent: () -> Bool) async -> DictationDelivery {
+        guard let destination, isCurrent(), !Task.isCancelled, isAccessibilityTrusted(), destination.target.allowsExplicitTyping else { return .unconfirmed }
+        if destination.isCurrent(after: nil) {
+            let result = await pasteText(text, to: destination, while: isCurrent)
+            if result != .needsCaret { return result }
         }
-        return events
+        guard destination.canTypeWithoutReadback, text.allSatisfy({ $0.utf16.count <= unicodeEventLimit }),
+              text.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control && !CharacterSet.newlines.contains($0) }) else { return .unconfirmed }
+        let activity = destination.target.activity()
+        var i = text.startIndex
+        while i < text.endIndex {
+            guard isCurrent(), !Task.isCancelled, destination.target.allowsExplicitTyping,
+                  activity == destination.target.activity() else { return .interrupted(remaining: String(text[i...])) }
+            let end = unicodeBatchEnd(in: text, from: i)
+            guard let events = unicodeEvents(forText: String(text[i..<end])) else { return .unconfirmed }
+            for event in events { event.postToPid(destination.target.pid) }
+            i = end
+            if i < text.endIndex { try? await Task.sleep(for: .milliseconds(12)) }
+        }
+        return .dispatched
+    }
+
+    private static let unicodeEventLimit = 20
+
+    static func unicodeEvents(for character: Character) -> [CGEvent]? {
+        unicodeEvents(forText: String(character))
+    }
+
+    private static func unicodeBatchEnd(in text: String, from start: String.Index) -> String.Index {
+        if text[start] == "\n" { return text.index(after: start) }
+        var end = start, units = 0
+        while end < text.endIndex, text[end] != "\n" {
+            let next = units + text[end].utf16.count
+            if next > unicodeEventLimit { break }
+            units = next
+            text.formIndex(after: &end)
+        }
+        return end
+    }
+
+    private static func unicodeEvents(forText text: String) -> [CGEvent]? {
+        let units = Array(text.utf16)
+        guard !units.isEmpty, units.count <= unicodeEventLimit,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return nil }
+        units.withUnsafeBufferPointer { buffer in
+            for event in [down, up] {
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+            }
+        }
+        return [down, up]
     }
 
     private static func postKey(keyCode: UInt16, modifierNames: [String]) {
-        var flags: CGEventFlags = []
-        for name in modifierNames {
-            switch name.lowercased() {
-            case "command", "cmd": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "option", "alt": flags.insert(.maskAlternate)
-            case "control", "ctrl": flags.insert(.maskControl)
-            default: break
-            }
-        }
-
+        let flags = CGEventFlags(rawValue: UInt64(KeymapStore.chordFlags(modifierNames).rawValue))
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
             return
@@ -477,39 +601,18 @@ enum SystemEventPoster {
     }
 
     private static func postDoubleModifier(_ modifierName: String) {
-        let spec: (keyCode: UInt16, rawFlags: UInt64)?
-        switch modifierName.lowercased() {
-        case "command", "cmd":
-            spec = (55, CGEventFlags.maskCommand.rawValue | 0x08 | 0x100)
-        case "shift":
-            spec = (56, CGEventFlags.maskShift.rawValue | 0x02 | 0x100)
-        case "option", "alt":
-            spec = (58, CGEventFlags.maskAlternate.rawValue | 0x20 | 0x100)
-        case "control", "ctrl":
-            spec = (59, CGEventFlags.maskControl.rawValue | 0x01 | 0x100)
-        case "function", "fn":
-            spec = (63, CGEventFlags.maskSecondaryFn.rawValue | 0x100)
-        default:
-            spec = nil
-        }
-        guard let spec else { return }
-
+        guard let spec = KeymapStore.modifier(named: modifierName) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
-
+        func send(down: Bool) {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: down) else { return }
+            event.type = .flagsChanged
+            event.flags = CGEventFlags(rawValue: down ? UInt64(spec.flag.rawValue) | spec.deviceBits | 0x100 : 0x100)
+            event.post(tap: .cghidEventTap)
+        }
         func sendTap(at delay: TimeInterval) {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if let down = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: true) {
-                    down.type = .flagsChanged
-                    down.flags = CGEventFlags(rawValue: spec.rawFlags)
-                    down.post(tap: .cghidEventTap)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                    if let up = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: false) {
-                        up.type = .flagsChanged
-                        up.flags = CGEventFlags(rawValue: 0x100)
-                        up.post(tap: .cghidEventTap)
-                    }
-                }
+                send(down: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { send(down: false) }
             }
         }
 
@@ -547,11 +650,24 @@ enum SystemEventPoster {
 final class MouseModeController {
     private var initialDelayTimer: Timer?
     private var moveTimer: Timer?
-    private var safetyTimer: Timer?
     private var directionX: CGFloat = 0
     private var directionY: CGFloat = 0
     private var moveStartedAt: Date = Date()
     private var virtualPosition: CGPoint?
+
+    typealias Action = (label: String, perform: () -> Void)
+
+    func action(for usage: UInt16) -> Action? {
+        switch usage {
+        case 0x0042: return ("光标上移", { self.startMoving(dx: 0, dy: -1) })
+        case 0x0043: return ("光标下移", { self.startMoving(dx: 0, dy: 1) })
+        case 0x0044: return ("光标左移", { self.startMoving(dx: -1, dy: 0) })
+        case 0x0045: return ("光标右移", { self.startMoving(dx: 1, dy: 0) })
+        case 0x0041: return ("鼠标左键点击", postLeftClick)
+        case 0x0224: return ("鼠标右键点击", postRightClick)
+        default: return nil
+        }
+    }
 
     func startMoving(dx: CGFloat, dy: CGFloat) {
         stopMoving()
@@ -575,9 +691,6 @@ final class MouseModeController {
             }
         }
 
-        safetyTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
-            self?.stopMoving()
-        }
     }
 
     func stopMoving() {
@@ -585,8 +698,6 @@ final class MouseModeController {
         initialDelayTimer = nil
         moveTimer?.invalidate()
         moveTimer = nil
-        safetyTimer?.invalidate()
-        safetyTimer = nil
         directionX = 0
         directionY = 0
     }
@@ -660,10 +771,18 @@ enum RemoteVoiceOverlayState: Equatable {
     case writing
     case completed(String)
     case failed(String)
-    case unconfirmed(String, dispatched: Bool)
+    case modelOffer(message: String, model: QwenModel, recoveredTurn: Int?, containsPreview: Bool)
+    case recoverable(turn: Int, reason: DictationRecovery.Reason)
     case retrying
     case review(original: String, candidate: String, canReplace: Bool, note: String?)
     case notice(String)
+
+    var recoveryTurn: Int? {
+        switch self {
+        case .recoverable(let turn, _), .modelOffer(_, _, let turn?, _): turn
+        default: nil
+        }
+    }
 
     var progressLabel: String? {
         switch self {
@@ -689,8 +808,10 @@ final class RemoteVoiceOverlayModel: ObservableObject {
     }
     var onFinishAndPaste: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCopy: ((String, Bool) -> Void)?
+    var onCopy: ((Int) -> Void)?
+    var onChooseCaret: ((Int) -> Void)?
     var onRetry: (() -> Void)?
+    var onModelDownload: (@MainActor (QwenModel) -> Void)?
     var onKeep: (() -> Void)?
     var onCopyCandidate: (() -> Void)?
     var onReplace: (() -> Void)?
@@ -706,45 +827,50 @@ private enum RemoteVoiceOverlayLayout {
 
 final class RemoteVoiceOverlayController {
     let model = RemoteVoiceOverlayModel()
+    private let modelStore: @MainActor (QwenModel) -> QwenModelStore
     private let visibleFrame: () -> NSRect?
     private var panel: RemoteVoiceFloatingPanel?
     private var hideWorkItem: DispatchWorkItem?
     private var meter = DictationLevelMeter()
     private var contentSize = NSSize.zero
 
-    init(visibleFrame: @escaping () -> NSRect? = { (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame }) {
+    init(modelStore: @escaping @MainActor (QwenModel) -> QwenModelStore = QwenModelStore.store(for:),
+         visibleFrame: @escaping () -> NSRect? = { (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame }) {
+        self.modelStore = modelStore
         self.visibleFrame = visibleFrame
     }
 
-    var onFinishAndPaste: (() -> Void)? {
-        didSet { model.onFinishAndPaste = onFinishAndPaste }
-    }
-    var onCancel: (() -> Void)? { didSet { model.onCancel = onCancel } }
-    var onCopy: ((String, Bool) -> Void)? { didSet { model.onCopy = onCopy } }
-    var onRetry: (() -> Void)? { didSet { model.onRetry = onRetry } }
-    var onKeep: (() -> Void)? { didSet { model.onKeep = onKeep } }
-    var onCopyCandidate: (() -> Void)? { didSet { model.onCopyCandidate = onCopyCandidate } }
-    var onReplace: (() -> Void)? { didSet { model.onReplace = onReplace } }
-
-    func showPreparing() {
+    func present(_ state: RemoteVoiceOverlayState) {
         hideWorkItem?.cancel()
         hideWorkItem = nil
+        model.state = state
+        presentPanel()
+        let seconds: TimeInterval
+        switch state {
+        case .completed: seconds = model.canRetry ? 4.5 : 1.35
+        case .failed: seconds = 5
+        case .recoverable: seconds = 7
+        case .notice: seconds = 3
+        default: return
+        }
+        let item = DispatchWorkItem { [weak self] in self?.hideImmediately() }
+        hideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    func showPreparing() {
         model.transcript = ""
         model.stablePrefix = ""
         model.canRetry = false
-        model.state = .preparing
-        presentPanel()
+        present(.preparing)
     }
 
     func showRecording(transcript: String = "") {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
         model.transcript = transcript
         model.stablePrefix = ""
         meter = DictationLevelMeter()
         model.levels = meter.levels
-        model.state = .recording
-        presentPanel()
+        present(.recording)
     }
 
     func updateLevels(_ samples: [Float]) {
@@ -759,66 +885,45 @@ final class RemoteVoiceOverlayController {
     }
 
     func showFinalizing() {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
-        model.state = .finalizing
-        presentPanel()
+        present(.finalizing)
     }
 
     func showWriting(_ text: String) {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
         model.transcript = text
         model.stablePrefix = text
-        model.state = .writing
-        presentPanel()
+        present(.writing)
     }
 
     func showCompleted(_ text: String, canRetry: Bool = false) {
-        hideWorkItem?.cancel()
         model.transcript = text
         model.canRetry = canRetry
-        model.state = .completed(text)
-        presentPanel()
-        scheduleAutoHide(after: canRetry ? 4.5 : 1.35)
+        present(.completed(text))
     }
 
-    func showFailed(_ message: String) {
-        hideWorkItem?.cancel()
-        model.state = .failed(message)
-        presentPanel()
-        scheduleAutoHide(after: 2.0)
-    }
-
-    func showUnconfirmed(_ text: String, dispatched: Bool, canRetry: Bool = false) {
-        hideWorkItem?.cancel()
+    func showRecovery(turn: Int, reason: DictationRecovery.Reason, canRetry: Bool = false) {
         model.canRetry = canRetry
-        model.state = .unconfirmed(text, dispatched: dispatched)
-        presentPanel()
-        scheduleAutoHide(after: 7)
+        present(.recoverable(turn: turn, reason: reason))
     }
 
-    func showRetrying() {
-        hideWorkItem?.cancel()
-        model.state = .retrying
-        presentPanel()
-    }
-
-    func showReview(original: String, candidate: String, canReplace: Bool, note: String?) {
-        hideWorkItem?.cancel()
-        model.state = .review(original: original, candidate: candidate, canReplace: canReplace, note: note)
-        presentPanel()
-    }
-
-    func showNotice(_ text: String) {
-        hideWorkItem?.cancel()
-        model.state = .notice(text)
-        presentPanel()
-        scheduleAutoHide(after: 3)
+    func showSpeechFailure(_ message: String, hint: SpeechFailureHint, recoveredTurn: Int? = nil,
+                           containsPreview: Bool = false, hasRuntime: Bool = QwenModelStore.hasRuntime) {
+        let choice = hint != .none && hasRuntime ? MainActor.assumeIsolated {
+            QwenModelStore.suggestedDownload(preferred: .preferred, store: modelStore)
+        } : nil
+        if let choice {
+            present(.modelOffer(message: message, model: choice, recoveredTurn: recoveredTurn, containsPreview: containsPreview))
+        } else if let recoveredTurn {
+            showRecovery(turn: recoveredTurn, reason: containsPreview ? .preview : .incomplete)
+        } else {
+            present(.failed(message))
+        }
     }
 
     func dismissUnconfirmed() {
-        if case .unconfirmed = model.state { hideImmediately() }
+        if case .recoverable = model.state { hideImmediately() }
+        if case .modelOffer(let message, let choice, _?, _) = model.state {
+            present(.modelOffer(message: message, model: choice, recoveredTurn: nil, containsPreview: false))
+        }
     }
 
     func hideImmediately() {
@@ -826,16 +931,10 @@ final class RemoteVoiceOverlayController {
         hideWorkItem = nil
         model.state = .hidden
         model.transcript = ""
+        model.stablePrefix = ""
+        model.canRetry = false
         panel?.resignKey()
         panel?.orderOut(nil)
-    }
-
-    private func scheduleAutoHide(after seconds: TimeInterval) {
-        let item = DispatchWorkItem { [weak self] in
-            self?.hideImmediately()
-        }
-        hideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     private func presentPanel() {
@@ -846,9 +945,16 @@ final class RemoteVoiceOverlayController {
         var scale = RemoteVoiceOverlayLayout.compactScale
         switch model.state {
         case .preparing, .recording, .finalizing, .writing: designWidth = preview ? 656 : 266
-        case .unconfirmed: designWidth = model.canRetry ? 560 : 448
+        case .recoverable: designWidth = model.canRetry ? 560 : 448
         case .completed: designWidth = model.canRetry ? 440 : 356
-        case .failed, .retrying, .notice: designWidth = 486
+        case .retrying, .notice: designWidth = 486
+        case .failed:
+            designWidth = 486
+            designHeight = 132
+        case .modelOffer:
+            designWidth = 326
+            designHeight = 156
+            scale = 1
         case .review:
             designWidth = 420
             designHeight = 220
@@ -860,7 +966,7 @@ final class RemoteVoiceOverlayController {
             height: designHeight * scale + RemoteVoiceOverlayLayout.compactInset * 2
         )
         switch model.state {
-        case .recording, .unconfirmed, .review, .retrying: panel.ignoresMouseEvents = false
+        case .recording, .recoverable, .modelOffer, .review, .retrying: panel.ignoresMouseEvents = false
         case .completed: panel.ignoresMouseEvents = !model.canRetry
         default: panel.ignoresMouseEvents = true
         }
@@ -868,7 +974,7 @@ final class RemoteVoiceOverlayController {
         if resized {
             contentSize = size
             let content = AnyView(
-                RemoteVoiceOverlayView(model: model)
+                RemoteVoiceOverlayView(model: model, modelStore: modelStore)
                     .frame(
                         width: designWidth,
                         height: designHeight
@@ -901,6 +1007,7 @@ final class RemoteVoiceOverlayController {
             defer: false
         )
         panel.level = .statusBar
+        panel.isRestorable = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications, .transient, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -922,6 +1029,7 @@ private final class RemoteVoiceFloatingPanel: NSPanel {
 
 private struct RemoteVoiceOverlayView: View {
     @ObservedObject var model: RemoteVoiceOverlayModel
+    let modelStore: @MainActor (QwenModel) -> QwenModelStore
     @State private var isCapsuleHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -944,14 +1052,35 @@ private struct RemoteVoiceOverlayView: View {
                         if model.canRetry { retryButton }
                     }.font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 }
-            case .unconfirmed(let text, let dispatched):
+            case .modelOffer(let message, let choice, let turn, let containsPreview):
+                RemoteVoiceSurface(form: .preview) {
+                    DictationModelOfferView(message: message, model: choice, store: modelStore(choice),
+                                            containsPreview: containsPreview,
+                                            download: { model.onModelDownload?(choice) },
+                                            copyPartial: turn.map { id in { model.onCopy?(id) } },
+                                            dismiss: { model.onKeep?() })
+                }
+            case .failed(let message):
+                RemoteVoiceSurface {
+                    Text(message)
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(Color.red)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: RemoteVoiceOverlayLayout.messageWidth)
+                }
+            case .recoverable(let turn, let reason):
                 RemoteVoiceSurface {
                     HStack(spacing: 16) {
-                        Text(dispatched ? "已发送到光标" : "未确认写入")
-                        Button("复制听写") { model.onCopy?(text, dispatched) }
+                        Text(reason.rawValue)
+                        if reason == .chooseCaret {
+                            Button("在此输入") { model.onChooseCaret?(turn) }
+                                .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                        }
+                        Button(reason == .preview ? "复制预览" : reason == .incomplete ? "复制已识别部分" : "复制听写") { model.onCopy?(turn) }
                             .buttonStyle(.plain)
                             .foregroundStyle(Color.accentColor)
-                            .accessibilityLabel("复制这次听写")
+                            .accessibilityLabel(reason == .incomplete ? "复制已识别部分" : "复制这次听写")
                         if model.canRetry { retryButton }
                     }
                     .font(.system(size: 24, weight: .semibold))
@@ -1002,20 +1131,9 @@ private struct RemoteVoiceOverlayView: View {
     }
 
     private var unifiedCapsule: some View {
-        let isError: Bool = {
-            if case .failed = model.state { return true }
-            return false
-        }()
-
-        return RemoteVoiceSurface {
+        RemoteVoiceSurface {
             Group {
-                if case .failed(let message) = model.state {
-                    Text(message)
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(Color.red)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else if model.state == .recording && isCapsuleHovered {
+                if model.state == .recording && isCapsuleHovered {
                     HStack(spacing: 20) {
                         Text("正在听")
                         Button("取消") { model.onCancel?() }
@@ -1035,7 +1153,7 @@ private struct RemoteVoiceOverlayView: View {
                 }
             }
             .frame(
-                width: isError ? RemoteVoiceOverlayLayout.messageWidth : RemoteVoiceOverlayLayout.controlsWidth,
+                width: RemoteVoiceOverlayLayout.controlsWidth,
                 height: 54
             )
         }
@@ -1282,6 +1400,14 @@ enum ChromecastRemote {
         return ["chromecast remote", "chromecast voice remote", "chromecast with google tv remote"].contains(normalized)
     }
 
+    static func keyMatchesMicrophone(source: String?, microphone: UUID?, paired: [String: UUID],
+                                     keyCount: Int, voiceCount: Int) -> Bool {
+        if let source, let linked = paired[source] { return linked == microphone }
+        guard keyCount > 1 || voiceCount > 1 else { return true }
+        guard let source, let microphone else { return false }
+        return UUID(uuidString: source) == microphone
+    }
+
     static func nextCandidate(_ live: [(id: UUID, name: String?)], excluding skipped: Set<UUID>) -> UUID? {
         live.filter { !skipped.contains($0.id) }.min {
             let lhs = matchesName($0.name), rhs = matchesName($1.name)
@@ -1297,17 +1423,21 @@ enum RemoteKeyState {
 final class RemoteKeyMonitor {
     private var manager: IOHIDManager?
     private var devices: [UInt: IOReturn] = [:]
+    private var identities: [UInt: String] = [:]
+    var sourceIdentity: String? { owner.flatMap { identities[$0] } }
+    var readyIdentities: Set<String> { Set(devices.compactMap { $0.value == kIOReturnSuccess ? identities[$0.key] : nil }) }
     private var owner: UInt?
     private var managerDenied = false
     private var lastAccessGranted = false
     private var activeUsage: UInt16?
-    private var repeatInitialTimer: Timer?
-    private var repeatIntervalTimer: Timer?
-    private var repeatSafetyTimer: Timer?
+    private var repeatTimers: [Timer] = []
+    private var releaseDeadline: Timer?
+    private var lastHIDActivity: ContinuousClock.Instant?
 
     var onUsageReceived: ((UInt16, Bool) -> Void)?
     var onUsageReleased: ((UInt16) -> Void)?
     var onStatusChanged: ((RemoteKeyState) -> Void)?
+    var onRemoteWake: (() -> Void)?
 
     var state: RemoteKeyState {
         if devices.values.contains(kIOReturnSuccess) { return .ready }
@@ -1328,7 +1458,8 @@ final class RemoteKeyMonitor {
         IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, _, device in
             guard let context else { return }
             let monitor = Unmanaged<RemoteKeyMonitor>.fromOpaque(context).takeUnretainedValue()
-            monitor.deviceAdded(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), result: result)
+            let physical = IOHIDDeviceGetProperty(device, kIOHIDPhysicalDeviceUniqueIDKey as CFString) as? String
+            monitor.deviceAdded(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), result: result, identity: physical)
         }, context)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
             guard let context else { return }
@@ -1355,6 +1486,7 @@ final class RemoteKeyMonitor {
         }
         resetPressedState()
         devices.removeAll()
+        identities.removeAll()
         managerDenied = false
         onStatusChanged?(state)
     }
@@ -1366,13 +1498,20 @@ final class RemoteKeyMonitor {
         lastAccessGranted = granted
     }
 
-    func deviceAdded(_ id: UInt, result: IOReturn) {
+    func deviceAdded(_ id: UInt, result: IOReturn, identity: String? = nil) {
+        let wasReady = state == .ready
         devices[id] = result
+        identities[id] = identity?.isEmpty == false ? identity : "hid-" + String(id)
         onStatusChanged?(state)
+        if !wasReady, state == .ready {
+            lastHIDActivity = .now
+            onRemoteWake?()
+        }
     }
 
     func deviceRemoved(_ id: UInt) {
         devices.removeValue(forKey: id)
+        identities.removeValue(forKey: id)
         if owner == id { resetPressedState() }
         onStatusChanged?(state)
     }
@@ -1382,64 +1521,53 @@ final class RemoteKeyMonitor {
         let bytes = Array(data)
         guard bytes.count == 2 || (bytes.count == 3 && bytes[0] == 2) else { return }
         let usage = UInt16(bytes[bytes.count - 2]) | UInt16(bytes[bytes.count - 1]) << 8
+        if usage != 0 {
+            let now = ContinuousClock.now
+            if let lastHIDActivity, now - lastHIDActivity >= .seconds(4) { onRemoteWake?() }
+            lastHIDActivity = now
+        }
         owner = usage == 0 ? nil : id
         handleUsagePacket(usage)
+        if usage != 0 { releaseDeadline?.fireDate = Date(timeIntervalSinceNow: 8) }
     }
 
     func resetPressedState() {
         owner = nil
-        stopRepeatTimers()
-        if let prev = activeUsage {
+        releaseActiveUsage()
+    }
+
+    private func releaseActiveUsage() {
+        releaseDeadline?.invalidate()
+        releaseDeadline = nil
+        repeatTimers.forEach { $0.invalidate() }
+        repeatTimers.removeAll(keepingCapacity: true)
+        if let previous = activeUsage {
             activeUsage = nil
-            onUsageReleased?(prev)
+            onUsageReleased?(previous)
         }
     }
 
     private func handleUsagePacket(_ usage: UInt16) {
-        if usage == 0x0000 {
-            stopRepeatTimers()
-            if let prev = activeUsage {
-                activeUsage = nil
-                onUsageReleased?(prev)
-            }
-            return
+        guard activeUsage != usage else { return }
+        releaseActiveUsage()
+        guard usage != 0 else { return }
+        activeUsage = usage
+        onUsageReceived?(usage, false)
+        schedule(for: usage, after: 0.38) { monitor in
+            monitor.onUsageReceived?(usage, true)
+            monitor.schedule(for: usage, after: 0.09, repeats: true) { $0.onUsageReceived?(usage, true) }
         }
-
-        if activeUsage != usage {
-            stopRepeatTimers()
-            if let prev = activeUsage {
-                activeUsage = nil
-                onUsageReleased?(prev)
-            }
-            activeUsage = usage
-            onUsageReceived?(usage, false)
-
-            repeatInitialTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
-                guard let self, self.activeUsage == usage else { return }
-                self.onUsageReceived?(usage, true)
-                self.repeatIntervalTimer = Timer.scheduledTimer(withTimeInterval: 0.09, repeats: true) { [weak self] _ in
-                    guard let self, self.activeUsage == usage else { return }
-                    self.onUsageReceived?(usage, true)
-                }
-            }
-
-            repeatSafetyTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
-                guard let self, self.activeUsage == usage else { return }
-                self.stopRepeatTimers()
-                self.activeUsage = nil
-                self.owner = nil
-                self.onUsageReleased?(usage)
-            }
-        }
+        let deadline = Timer(timeInterval: 8, repeats: false) { [weak self] _ in self?.resetPressedState() }
+        releaseDeadline = deadline
+        RunLoop.main.add(deadline, forMode: .common)
     }
 
-    private func stopRepeatTimers() {
-        repeatInitialTimer?.invalidate()
-        repeatInitialTimer = nil
-        repeatIntervalTimer?.invalidate()
-        repeatIntervalTimer = nil
-        repeatSafetyTimer?.invalidate()
-        repeatSafetyTimer = nil
+    private func schedule(for usage: UInt16, after seconds: TimeInterval, repeats: Bool = false,
+                          _ fire: @escaping (RemoteKeyMonitor) -> Void) {
+        repeatTimers.append(.scheduledTimer(withTimeInterval: seconds, repeats: repeats) { [weak self] _ in
+            guard let self, self.activeUsage == usage else { return }
+            fire(self)
+        })
     }
 }
 
@@ -1514,7 +1642,6 @@ final class IMAADPCMDecoder {
             return result
         }
         guard length > 6 else { return result }
-        if data.count == length { pendingFrame.removeAll(keepingCapacity: true) }
         pendingFrame.append(data)
         while pendingFrame.count >= length {
             let frame = pendingFrame.prefix(length)
@@ -1585,26 +1712,28 @@ final class RemoteVoiceDictationManager {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var finishTimer: Timer?
+    private var applePartial: String?
     private var appleCompletion: ((SpeechOutput) -> Void)?
     private var generation = 0
 
     var enhanced: Bool {
-        QwenModel.preferred.available() != nil && QwenModelStore.libraryURL.map { FileManager.default.fileExists(atPath: $0.path) } == true
+        QwenModelStore.hasRuntime && QwenModel.preferred.available() != nil
     }
 
-    func prepare(onReady: @escaping (Bool, String?) -> Void) {
-        if enhanced { onReady(true, nil); return }
+    func prepare(onReady: @escaping (String?, SpeechFailureHint) -> Void) {
+        if enhanced { onReady(nil, .none); return }
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
-            if let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition { onReady(true, nil) }
-            else { onReady(false, "本机普通话听写不可用，请在偏好设置中下载增强模型") }
+            if canUseApple { onReady(nil, .none) }
+            else { onReady("系统普通话听写暂不可用", .offerLocalModel) }
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization { status in
                 DispatchQueue.main.async {
-                    onReady(false, status == .authorized ? "语音权限已开启，请再按语音键开始说话" : "请允许语音识别，或下载增强模型")
+                    if status == .authorized { onReady("语音权限已开启，请再按语音键", .none) }
+                    else { onReady("系统语音识别未获授权", .setupRequired) }
                 }
             }
-        default: onReady(false, "请允许语音识别，或在偏好设置中下载增强模型")
+        default: onReady("系统语音识别未获授权", .setupRequired)
         }
     }
 
@@ -1623,9 +1752,17 @@ final class RemoteVoiceDictationManager {
             let epoch = generation
             qwen.transcribe(samples, model: model, terms: terms, preview: preview) { [weak self] output in
                 guard let self, self.generation == epoch, preview?.isCancelled != true else { completion(.failed("听写已取消")); return }
-                if case .failed = output, self.canUseApple {
-                    self.recognizeWithApple(samples, terms: terms, preview: preview, completion: completion)
-                } else { completion(output) }
+                if case .failed(let message, let partial, let tentative, _) = output {
+                    if self.canUseApple {
+                        self.recognizeWithApple(samples, terms: terms, preview: preview, completion: completion)
+                        return
+                    }
+                    if !self.enhanced {
+                        completion(.failed(message, recovered: partial, containsPreview: tentative, hint: .setupRequired))
+                        return
+                    }
+                }
+                completion(output)
             }
         } else { recognizeWithApple(samples, terms: terms, preview: preview, completion: completion) }
     }
@@ -1635,18 +1772,36 @@ final class RemoteVoiceDictationManager {
     }
 
     func retry(_ samples: [Float], prompt: String) async -> SpeechOutput {
-        guard let model = QwenModel.preferred.available(), let qwen else { return .failed("请先在偏好设置中下载或修复增强模型") }
-        return await withCheckedContinuation { continuation in
-            qwen.transcribe(samples, model: model, prompt: prompt) { continuation.resume(returning: $0) }
-        }
+        guard let model = QwenModel.preferred.available(), let qwen else { return .failed("重识别需要本地模型", hint: .setupRequired) }
+        return await qwen.retry(samples, model: model, prompt: prompt)
     }
 
     private var canUseApple: Bool {
         SFSpeechRecognizer.authorizationStatus() == .authorized && recognizer?.isAvailable == true && recognizer?.supportsOnDeviceRecognition == true
     }
 
+    static func appleFailure(_ error: NSError, partial: String? = nil) -> SpeechOutput {
+        func failure(_ message: String, _ hint: SpeechFailureHint) -> SpeechOutput {
+            .failed(message, recovered: partial, containsPreview: partial != nil, hint: hint)
+        }
+        var cause: NSError? = error
+        for _ in 0..<8 {
+            guard let current = cause else { break }
+            switch (current.domain, current.code) {
+            case ("kLSRErrorDomain", 201): return failure("系统听写未开启", .setupRequired)
+            case ("kLSRErrorDomain", 102): return failure("系统听写缺少语言资源", .setupRequired)
+            case ("kAFAssistantErrorDomain", 1700): return failure("系统语音识别未获授权", .setupRequired)
+            case ("kAFAssistantErrorDomain", 1110): return failure("未识别到语音，请再说一次", .none)
+            case ("kLSRErrorDomain", 301): return failure("听写已取消", .none)
+            default: cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+        }
+        return failure("系统听写暂时中断", .offerLocalModel)
+    }
+
     private func recognizeWithApple(_ samples: [Float], terms: [String], preview: Progress?, completion: @escaping (SpeechOutput) -> Void) {
-        guard canUseApple, let recognizer else { completion(.failed("本机语音识别不可用")); return }
+        guard preview?.isCancelled != true else { completion(.failed("听写已取消")); return }
+        guard canUseApple, let recognizer else { completion(.failed("系统普通话听写暂不可用", hint: .offerLocalModel)); return }
         guard !samples.isEmpty else { completion(.text("")); return }
         let count = AVAudioFrameCount(samples.count)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: count),
@@ -1655,44 +1810,61 @@ final class RemoteVoiceDictationManager {
         samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
         let req = Self.makeOnDeviceRequest(terms: terms)
         request = req
+        applePartial = nil
         appleCompletion = completion
         preview?.cancellationHandler = { [weak self, weak req] in
             DispatchQueue.main.async {
                 guard let self, let req, self.request === req else { return }
-                self.finishApple(.failed("听写已取消"))
+                self.finishApple(.failed("听写已取消"), cancelTask: true)
             }
         }
         task = recognizer.recognitionTask(with: req) { [weak self, weak req] result, error in
             DispatchQueue.main.async {
                 guard let self, let req, self.request === req else { return }
-                if error != nil { self.finishApple(.failed("系统听写中断，未输入未确认的文字")) }
+                if let result, !result.bestTranscription.formattedString.isEmpty {
+                    self.applePartial = result.bestTranscription.formattedString
+                }
+                if let error { self.finishApple(Self.appleFailure(error as NSError, partial: self.applePartial)) }
                 else if let result, result.isFinal { self.finishApple(.text(result.bestTranscription.formattedString)) }
             }
         }
         req.append(buffer)
         req.endAudio()
         // 中文句尾和同音词可能在最终回调中才校正，超时仅用于识别服务失去响应。
-        finishTimer = Timer(timeInterval: max(5, Double(count) / 16000 + 3), repeats: false) { [weak self] _ in
-            self?.finishApple(.failed("系统听写未返回最终结果"))
+        finishTimer = Timer(timeInterval: max(5, Double(count) / 16000 + 3), repeats: false) { [weak self, weak req] _ in
+            guard let self, let req, self.request === req else { return }
+            self.finishApple(.failed("系统听写未响应", recovered: self.applePartial, containsPreview: self.applePartial != nil, hint: .offerLocalModel), cancelTask: true)
         }
         if let finishTimer { RunLoop.main.add(finishTimer, forMode: .common) }
     }
 
-    func cancel() { generation += 1; finishApple(.failed("听写已取消")) }
+    func cancel() {
+        generation += 1
+        finishApple(.failed("听写已取消"), cancelTask: true)
+        qwen?.discardContext()
+    }
 
-    private func finishApple(_ result: SpeechOutput) {
+    private func finishApple(_ result: SpeechOutput, cancelTask: Bool = false) {
         finishTimer?.invalidate()
         finishTimer = nil
         request = nil
-        task?.cancel()
+        let previous = task
         task = nil
+        applePartial = nil
         let completion = appleCompletion
         appleCompletion = nil
+        if cancelTask { previous?.cancel() }
         completion?(result)
     }
 }
 
 // MARK: - CoreBluetooth Voice Button Monitor
+
+struct VoiceDevice: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    var label: String { name + " · " + id.uuidString.suffix(4) }
+}
 
 final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private let deviceInfoUUID = CBUUID(string: "180A")
@@ -1702,12 +1874,23 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
     private let voiceRXCharUUID = CBUUID(string: "AB5E0003-5A21-4F05-BC7D-AF01F617B664")
     private let voiceControlCharUUID = CBUUID(string: "AB5E0004-5A21-4F05-BC7D-AF01F617B664")
 
+    private var preferredDevice: UUID?
+    private(set) var availableDevices: [VoiceDevice] = [] {
+        didSet { if oldValue != availableDevices { onDevicesChanged?(availableDevices) } }
+    }
+    var activeDevice: UUID? { voiceReady ? peripheral?.identifier : nil }
+    var onDevicesChanged: (([VoiceDevice]) -> Void)?
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var txChar: CBCharacteristic?
     private var isVoicePressed = false
     private var reconnectWorkItem: DispatchWorkItem?
     private var connectionDeadline: DispatchWorkItem?
+    private var audioDeadline: DispatchWorkItem?
+    private var writeDeadline: DispatchWorkItem?
+    private var writes: [[UInt8]] = []
+    private var waitingForWrite = false
+    private(set) var hasReceivedAudio = false
     private var attempted = Set<UUID>()
     private var incompatible = Set<UUID>()
     private var running = false
@@ -1716,6 +1899,7 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
     private let decoder = IMAADPCMDecoder()
     private var capabilitiesRequested = false
+    private var capabilityQuerySent = false
     private var usesVersionOne = false
     private var legacyCodec = IMAADPCMDecoder.Codec.narrowband
     private var requestedLegacyCodec: IMAADPCMDecoder.Codec?
@@ -1729,8 +1913,9 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     var onVoicePressed: (() -> Void)?
     var onVoiceReleased: (() -> Void)?
+    var onFirstAudio: (() -> Void)?
     var onAudioSamples: (([Float]) -> Void)?
-    var onStreamEnded: (() -> Void)?
+    var onStreamEnded: ((String?) -> Void)?
     var onConnectionChanged: ((Bool) -> Void)?
 
     func start() {
@@ -1751,27 +1936,53 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
             connectIfAvailable()
         } else {
             clearConnection()
+            availableDevices = []
             attempted.removeAll()
             incompatible.removeAll()
             if central.state == .unauthorized { BridgeLogger.shared.log("蓝牙权限未授权：语音键暂不可用（不影响其它 14 个按键）") }
         }
     }
 
-    private func connectIfAvailable() {
-        guard running, peripheral == nil, let central, central.state == .poweredOn else { return }
+    func remoteDidWake() {
+        guard reconnectWorkItem != nil else { return }
+        connectIfAvailable(retryAfter: 0.3)
+    }
+
+    func selectDevice(_ id: UUID) {
+        guard availableDevices.contains(where: { $0.id == id }) else { return }
+        preferredDevice = id
+        attempted.remove(id)
+        if peripheral?.identifier != id { clearConnection(); connectIfAvailable() }
+    }
+
+    @discardableResult func refreshDevices() -> [CBPeripheral] {
+        guard let central, central.state == .poweredOn else { availableDevices = []; return [] }
         // 仅尝试系统当前已连接的设备，配对历史中的离线遥控器不会阻塞替换设备。
         var candidates = central.retrieveConnectedPeripherals(withServices: [voiceServiceUUID])
         let hidRemotes = central.retrieveConnectedPeripherals(withServices: [CBUUID(string: "1812")])
         for remote in hidRemotes where ChromecastRemote.matchesName(remote.name) && !candidates.contains(remote) {
             candidates.append(remote)
         }
+        availableDevices = candidates.filter { !incompatible.contains($0.identifier) }.map {
+            VoiceDevice(id: $0.identifier, name: $0.name ?? "遥控器")
+        }.sorted { $0.label < $1.label }
+        return candidates
+    }
+
+    private func connectIfAvailable(retryAfter delay: TimeInterval = 4) {
+        guard running, peripheral == nil, let central, central.state == .poweredOn else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        let candidates = refreshDevices()
         let live = Set(candidates.map(\.identifier))
         incompatible.formIntersection(live)
         attempted.formIntersection(live)
-        let next = ChromecastRemote.nextCandidate(candidates.map { ($0.identifier, $0.name) }, excluding: incompatible.union(attempted))
+        let chosen = preferredDevice.flatMap { id in candidates.first { $0.identifier == id && !incompatible.contains(id) } }
+        let next = chosen.flatMap { attempted.contains($0.identifier) ? nil : $0.identifier }
+            ?? ChromecastRemote.nextCandidate(candidates.map { ($0.identifier, $0.name) }, excluding: incompatible.union(attempted))
         guard let remote = candidates.first(where: { $0.identifier == next }) else {
             attempted.removeAll()
-            scheduleReconnect(after: 4)
+            scheduleReconnect(after: delay)
             return
         }
         attempted.insert(remote.identifier)
@@ -1883,24 +2094,78 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
               chars.contains(where: { $0.uuid == voiceControlCharUUID && $0.isNotifying }) else { return }
         capabilitiesRequested = true
         sendCommand([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03])
+    }
+
+    private func acknowledgeVoiceChannel() {
         connectionDeadline?.cancel()
         connectionDeadline = nil
         voiceReady = true
     }
 
     private func sendCommand(_ bytes: [UInt8]) {
-        guard let peripheral, let txChar else { return }
-        let writeType: CBCharacteristicWriteType = txChar.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(Data(bytes), for: txChar, type: writeType)
+        if bytes.first == 0x0E && writes.contains(bytes) { return }
+        writes.append(bytes)
+        flushWrites()
+    }
+
+    private func flushWrites() {
+        guard let peripheral, let txChar, !waitingForWrite else { return }
+        while let bytes = writes.first {
+            if txChar.properties.contains(.write) {
+                waitingForWrite = true
+                let deadline = DispatchWorkItem { [weak self, weak peripheral] in
+                    if let self, let peripheral, self.waitingForWrite { self.tryNext(peripheral) }
+                }
+                writeDeadline = deadline
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: deadline)
+                peripheral.writeValue(Data(bytes), for: txChar, type: .withResponse)
+                return
+            }
+            guard peripheral.canSendWriteWithoutResponse else { return }
+            writes.removeFirst()
+            peripheral.writeValue(Data(bytes), for: txChar, type: .withoutResponse)
+            if bytes.first == 0x0A {
+                capabilityQuerySent = true
+                if availableDevices.count == 1 { connectionDeadline?.cancel(); connectionDeadline = nil }
+            }
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        if peripheral === self.peripheral { flushWrites() }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral, characteristic === txChar, waitingForWrite, !writes.isEmpty else { return }
+        writeDeadline?.cancel()
+        writeDeadline = nil
+        let command = writes.removeFirst()
+        waitingForWrite = false
+        if error != nil { tryNext(peripheral); return }
+        // Legacy firmware can acknowledge the GATT write without a capabilities packet.
+        if command.first == 0x0A {
+            capabilityQuerySent = true
+            connectionDeadline?.cancel()
+            connectionDeadline = nil
+        }
+        flushWrites()
     }
 
     func startMicrophone() -> Bool {
-        guard voiceReady, peripheral?.state == .connected, txChar != nil else { return false }
+        guard voiceReady || capabilityQuerySent, peripheral?.state == .connected, txChar != nil else { return false }
         if activeStreamID == nil && !openingMicrophone {
             openingMicrophone = true
             requestedLegacyCodec = usesVersionOne ? nil : legacyCodec
             decoder.reset(codec: usesVersionOne ? .wideband : legacyCodec, legacyFrameLength: legacyFrameLength)
             sendCommand(usesVersionOne ? [0x0C, 0x01] : [0x0C, 0x00, legacyCodec.rawValue])
+        }
+        if !hasReceivedAudio, audioDeadline == nil {
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self, !self.hasReceivedAudio else { return }
+                self.onStreamEnded?("遥控器未返回麦克风音频，请重试")
+            }
+            audioDeadline = deadline
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: deadline)
         }
         if extendTimer == nil {
             extendTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -1912,11 +2177,17 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     func stopMicrophone(completion: @escaping () -> Void) {
+        audioDeadline?.cancel()
+        audioDeadline = nil
         extendTimer?.invalidate()
         extendTimer = nil
         drainTimeout?.cancel()
         drainTimeout = nil
         onDrained = completion
+        let pending = waitingForWrite ? 1 : 0
+        if writes.count > pending {
+            writes.removeSubrange(pending...)
+        }
         guard activeStreamID != nil || openingMicrophone else {
             finishDraining()
             return
@@ -1933,11 +2204,24 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
         drainTimeout = nil
         openingMicrophone = false
         activeStreamID = nil
+        hasReceivedAudio = false
         deliverDecoderTail()
         onAudioSamples = nil
         let completion = onDrained
         onDrained = nil
         completion?()
+    }
+
+    private func deliver(_ samples: [Float]) {
+        guard !samples.isEmpty, let onAudioSamples else { return }
+        if !hasReceivedAudio {
+            acknowledgeVoiceChannel()
+            hasReceivedAudio = true
+            audioDeadline?.cancel()
+            audioDeadline = nil
+            onFirstAudio?()
+        }
+        onAudioSamples(samples)
     }
 
     private func deliverDecoderTail() {
@@ -1946,10 +2230,18 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     private func resetAudioConnection() {
+        writeDeadline?.cancel()
+        writeDeadline = nil
+        audioDeadline?.cancel()
+        audioDeadline = nil
+        hasReceivedAudio = false
+        writes.removeAll()
+        waitingForWrite = false
         extendTimer?.invalidate()
         extendTimer = nil
         txChar = nil
         capabilitiesRequested = false
+        capabilityQuerySent = false
         usesVersionOne = false
         legacyCodec = .narrowband
         requestedLegacyCodec = nil
@@ -1958,13 +2250,12 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
         isVoicePressed = false
         activeStreamID = nil
         openingMicrophone = false
-        if onDrained != nil {
-            finishDraining()
-        } else if onAudioSamples != nil {
+        if onAudioSamples != nil {
             deliverDecoderTail()
             onAudioSamples = nil
-            onStreamEnded?()
+            onStreamEnded?("遥控器连接中断")
         }
+        if onDrained != nil { finishDraining() }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -1974,19 +2265,22 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
             verifyIdentity(of: peripheral, pnp: data)
             return
         }
-        guard voiceReady, error == nil, let data = characteristic.value else { return }
+        guard capabilitiesRequested else { return }
+        if error != nil { tryNext(peripheral); return }
+        guard let data = characteristic.value else { return }
         receive(data, from: characteristic.uuid)
     }
 
     func receive(_ data: Data, from characteristic: CBUUID) {
         if characteristic == voiceRXCharUUID {
-            onAudioSamples?(decoder.decode(data))
+            deliver(decoder.decode(data))
             return
         }
         guard characteristic == voiceControlCharUUID else { return }
         let bytes = [UInt8](data)
         switch bytes.first {
-        case 0x0B where bytes.count >= 9:
+        case 0x0B where bytes.count >= 9 && (bytes[1] == 1 || bytes[1] == 0 && bytes[2] == 4):
+            acknowledgeVoiceChannel()
             usesVersionOne = bytes[1] == 1
             usesStartSearch = usesVersionOne && bytes[4] == 0
             if !usesVersionOne, bytes[1] == 0, bytes[2] == 4 {
@@ -1996,6 +2290,8 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
                 legacyFrameLength = length > 6 ? length : nil
             }
         case 0x04:
+            guard bytes.count == 1 || (bytes.count >= 3 && IMAADPCMDecoder.Codec(rawValue: bytes[2]) != nil) else { return }
+            acknowledgeVoiceChannel()
             openingMicrophone = false
             if bytes.count >= 3, let codec = IMAADPCMDecoder.Codec(rawValue: bytes[2]) {
                 let id: UInt8 = bytes.count >= 4 ? bytes[3] : (bytes[1] == 0 ? 0 : 0xFF)
@@ -2016,9 +2312,9 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
                 decoder.reset(codec: requestedLegacyCodec ?? legacyCodec, legacyFrameLength: legacyFrameLength)
             }
         case 0x0A:
-            let tail = decoder.synchronize(bytes)
-            if !tail.isEmpty { onAudioSamples?(tail) }
+            deliver(decoder.synchronize(bytes))
         case 0x08 where usesStartSearch:
+            acknowledgeVoiceChannel()
             onVoicePressed?()
         case 0x00:
             deliverDecoderTail()
@@ -2031,11 +2327,11 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
             } else if released {
                 onVoiceReleased?()
             } else if bytes.count < 2 || bytes[1] != 4 {
-                onStreamEnded?()
+                onStreamEnded?(nil)
             }
         case 0x0C where openingMicrophone:
             openingMicrophone = false
-            onStreamEnded?()
+            onStreamEnded?("遥控器麦克风未能开启")
         default:
             break
         }
@@ -2045,11 +2341,20 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
 // MARK: - SwiftUI Settings View & ViewModel
 
 final class BridgeViewModel: ObservableObject {
+    @Published var downloadToShow: QwenModel?
     @Published var isAccessibilityTrusted = false
     @Published var isForwardingEnabled = true
     @Published var keyState = RemoteKeyState.disconnected
     @Published var voiceConnected = false
+    @Published var keyDeviceCount = 0
+    @Published var voiceDevices: [VoiceDevice] = []
+    @Published var activeVoice: UUID?
+    @Published var awaitingKeyBinding = false
     var connectionText: String {
+        if keyDeviceCount > 1 || voiceDevices.count > 1 {
+            let microphone = voiceDevices.first(where: { $0.id == activeVoice })?.label ?? "未连接"
+            return "按键设备 \(keyDeviceCount) 只 · 语音 \(microphone)"
+        }
         switch keyState {
         case .ready: return voiceConnected ? "遥控器已连接" : "按键已连接"
         case .needsPermission: return voiceConnected ? "语音已连接 · 按键需输入监控权限" : "按键需输入监控权限"
@@ -2061,16 +2366,7 @@ final class BridgeViewModel: ObservableObject {
     @Published var lastSignalSummary = "按下遥控器任意键即可实时查看响应"
     @Published var keymap: [String: KeyMapping] = [:]
 
-    var onRequestAccessibility: (() -> Void)?
-    var onRequestInputMonitoring: (() -> Void)?
-    var onToggleForwarding: (() -> Void)?
-    var onToggleMouseMode: (() -> Void)?
-    var onPresetSelected: ((String, ActionPreset) -> Void)?
-    var onCustomShortcutSelected: ((String, UInt16, [String]) -> Void)?
-    var onDoubleModifierSelected: ((String, String) -> Void)?
-    var onOpenKeymapFile: (() -> Void)?
-    var onTestMute: (() -> Void)?
-    var onResetDefaults: (() -> Void)?
+    weak var controller: AppDelegate?
 }
 
 enum RecordedShortcut {
@@ -2156,28 +2452,57 @@ final class ShortcutRecorderSession: ObservableObject {
     }
 }
 
-private struct RemoteKeySection: Identifiable {
-    let id: String
-    let title: String
-    let codes: [String]
+struct DictationModelOfferView: View {
+    let message: String
+    let model: QwenModel
+    @ObservedObject var store: QwenModelStore
+    let containsPreview: Bool
+    let download: () -> Void
+    var copyPartial: (() -> Void)?
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(store.installed ? "本地模型已就绪，按语音键重试" : message).font(.headline)
+            Text("离线听写 · Qwen \(model.title) · \(ByteCountFormatter.string(fromByteCount: Int64(store.total), countStyle: .decimal))")
+                .font(.subheadline).foregroundStyle(.secondary)
+            HStack {
+                Button(store.dictationActionTitle, action: download)
+                    .buttonStyle(.borderedProminent).tint(.accentColor)
+                if let copyPartial { Button(containsPreview ? "复制预览" : "复制已识别部分", action: copyPartial) }
+                Spacer()
+                Button("关闭", action: dismiss)
+            }
+        }
+        .frame(width: 282, alignment: .leading)
+    }
 }
 
 struct QwenModelSettings: View {
     @AppStorage(QwenModel.preferenceKey) private var preferred = QwenModel.recommended
     @ObservedObject private var fast = QwenModelStore.fast
     @ObservedObject private var accurate = QwenModelStore.accurate
+    @Binding var downloadToShow: QwenModel?
     var configureVoiceKey: (() -> Void)?
 
     var body: some View {
+        let selection = Binding(get: { downloadToShow ?? preferred }, set: { preferred = $0; downloadToShow = nil })
         let active = preferred.available { $0 == .accurate ? accurate.installed && !accurate.needsRepair : fast.installed && !fast.needsRepair }
         VStack(alignment: .leading, spacing: 6) {
-            Picker("听写模型", selection: $preferred) {
+            Picker("听写模型", selection: selection) {
                 Text(QwenModel.accurate.title).tag(QwenModel.accurate)
                 Text(QwenModel.fast.title).tag(QwenModel.fast)
             }
             .pickerStyle(.segmented)
-            QwenDownloadView(store: preferred == .accurate ? accurate : fast, activeModel: active, configureVoiceKey: configureVoiceKey)
-                .id(preferred)
+            QwenDownloadView(store: selection.wrappedValue == .accurate ? accurate : fast, activeModel: active, configureVoiceKey: configureVoiceKey)
+                .id(selection.wrappedValue)
+        }
+        .task {
+            while !Task.isCancelled {
+                fast.refreshAvailability()
+                accurate.refreshAvailability()
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
         }
     }
 }
@@ -2218,7 +2543,7 @@ struct QwenDownloadView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(store.needsRepair ? "所选模型需要修复" : activeModel.map { "当前听写 · \($0.title)" } ?? "当前听写 · Apple 本机识别")
+                Text(store.needsRepair ? "所选模型需要修复" : activeModel.map { "本地听写已就绪 · \($0.title)" } ?? "下载完成后即可离线听写")
                 if let configureVoiceKey { Button("将语音键用于听写", action: configureVoiceKey) }
                 Spacer()
                 if store.active {
@@ -2228,7 +2553,7 @@ struct QwenDownloadView: View {
                     if store.hasSavedDownload {
                         Button("清除下载…") { confirmDiscard = true }
                     }
-                    Button(store.hasSavedDownload ? "继续下载" : (store.installed || store.needsRepair ? "校验并修复" : "下载增强模型（\(bytes(store.total))）")) {
+                    Button(store.hasSavedDownload ? "继续下载" : (store.installed || store.needsRepair ? "校验并修复" : "下载本地模型（\(bytes(store.total))）")) {
                         store.install()
                     }
                 }
@@ -2253,27 +2578,18 @@ struct QwenDownloadView: View {
     }
 }
 
+private extension View {
+    func settingsCard(radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(shape)
+            .overlay(shape.stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1))
+    }
+}
+
 struct SettingsRootView: View {
     @ObservedObject var model: BridgeViewModel
     @StateObject private var recorder = ShortcutRecorderSession()
-
-    private let sections: [RemoteKeySection] = [
-        RemoteKeySection(
-            id: "nav",
-            title: "方向与导航",
-            codes: ["0x0042", "0x0043", "0x0044", "0x0045", "0x0041", "0x0224", "0x0223"]
-        ),
-        RemoteKeySection(
-            id: "media",
-            title: "音量与媒体",
-            codes: ["0x00E9", "0x00EA", "0x00E2", "0x0077", "0x0078"]
-        ),
-        RemoteKeySection(
-            id: "system",
-            title: "系统与语音",
-            codes: ["0x0189", "0x019E", "voice"]
-        )
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2291,7 +2607,7 @@ struct SettingsRootView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    ForEach(sections) { section in
+                    ForEach(KeymapStore.sections) { section in
                         VStack(alignment: .leading, spacing: 7) {
                             Text(section.title)
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -2299,10 +2615,9 @@ struct SettingsRootView: View {
                                 .padding(.horizontal, 4)
 
                             VStack(spacing: 0) {
-                                ForEach(Array(section.codes.enumerated()), id: \.element) { index, code in
-                                    let label = KeymapStore.orderedKeys.first(where: { $0.code == code })?.defaultLabel ?? code
-                                    keyRow(code: code, label: label)
-                                    if index < section.codes.count - 1 {
+                                ForEach(section.keys, id: \.code) { key in
+                                    keyRow(key)
+                                    if key.code != section.keys.last?.code {
                                         Divider()
                                             .opacity(0.42)
                                             .padding(.leading, 48)
@@ -2311,12 +2626,7 @@ struct SettingsRootView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 4)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
-                            )
+                            .settingsCard(radius: 12)
                         }
                     }
                 }
@@ -2325,28 +2635,12 @@ struct SettingsRootView: View {
             .scrollIndicators(.hidden)
 
             HStack(spacing: 10) {
-                Button {
-                    model.onTestMute?()
-                } label: {
-                    Label("试一下静音效果", systemImage: "speaker.slash")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .focusEffectDisabled()
-
+                footerButton("试一下静音效果", icon: "speaker.slash") { model.controller?.runMuteTest() }
                 Spacer()
-
-                Button {
+                footerButton("恢复默认设置", icon: "arrow.counterclockwise") {
                     recorder.stop()
-                    model.onResetDefaults?()
-                } label: {
-                    Label("恢复默认设置", systemImage: "arrow.counterclockwise")
-                        .font(.system(size: 12, weight: .medium))
+                    model.controller?.resetDefaultKeymap()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .focusEffectDisabled()
             }
         }
         .padding(.horizontal, 20)
@@ -2356,27 +2650,20 @@ struct SettingsRootView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear {
             recorder.stop()
+            model.downloadToShow = nil
         }
     }
 
-    private var headerCard: some View {
-        let forwardingBinding = Binding<Bool>(
-            get: { model.isForwardingEnabled },
-            set: { newValue in
-                if newValue != model.isForwardingEnabled {
-                    model.onToggleForwarding?()
-                }
-            }
-        )
-        let mouseModeBinding = Binding<Bool>(
-            get: { model.isMouseMode },
-            set: { newValue in
-                if newValue != model.isMouseMode {
-                    model.onToggleMouseMode?()
-                }
-            }
-        )
+    private func footerButton(_ title: LocalizedStringKey, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.system(size: 12, weight: .medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .focusEffectDisabled()
+    }
 
+    private var headerCard: some View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 ZStack {
@@ -2413,13 +2700,25 @@ struct SettingsRootView: View {
 
                 Spacer()
 
+                if model.voiceDevices.count > 1 {
+                    Menu("选择语音遥控器") {
+                        ForEach(model.voiceDevices) { device in
+                            Button(device.label) { model.controller?.chooseMicrophone(device.id) }
+                        }
+                    }
+                }
+                if model.keyDeviceCount > 1 || model.voiceDevices.count > 1 {
+                    Button(model.awaitingKeyBinding ? "请在同一遥控器上按确认键" : "关联当前语音遥控器的按键") {
+                        model.controller?.beginKeyBinding()
+                    }.disabled(model.activeVoice == nil)
+                }
                 if model.keyState == .needsPermission {
-                    Button("授权输入监控") { model.onRequestInputMonitoring?() }
+                    Button("授权输入监控") { model.controller?.requestInputMonitoring() }
                         .controlSize(.small)
                 }
                 if !model.isAccessibilityTrusted {
                     Button("前往授权") {
-                        model.onRequestAccessibility?()
+                        model.controller?.requestAccessibility()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -2429,58 +2728,22 @@ struct SettingsRootView: View {
 
             Divider().opacity(0.42)
             VStack(alignment: .leading, spacing: 6) {
-                if QwenModelStore.libraryURL.map({ FileManager.default.fileExists(atPath: $0.path) }) == true {
-                    let preset = KeymapStore.presets.first { $0.type == "remote_dictation" && model.keymap["voice"]?.type.lowercased() != "remote_dictation" }
-                    QwenModelSettings(configureVoiceKey: preset.map { item in { model.onPresetSelected?("voice", item) } })
+                if QwenModelStore.hasRuntime {
+                    let preset = KeymapStore.presets.first { $0.mapping.type == "remote_dictation" && model.keymap["voice"]?.type.lowercased() != "remote_dictation" }
+                    QwenModelSettings(downloadToShow: $model.downloadToShow, configureVoiceKey: preset.map { item in { model.controller?.updateKeyMapping(code: "voice", preset: item) } })
                 }
                 DictationVocabularySettings()
             }
             Divider().opacity(0.42)
 
             HStack(spacing: 18) {
-                HStack(spacing: 8) {
-                    Image(systemName: "computermouse")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(model.isMouseMode ? Color.accentColor : Color.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("飞鼠模式")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text("方向键控制指针，OK 左键、返回右键")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 6)
-                    Toggle("", isOn: mouseModeBinding)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .focusEffectDisabled()
-                }
-                .frame(maxWidth: .infinity)
-
+                modeToggle("飞鼠模式", detail: "方向键控制指针，OK 左键、返回右键", icon: "computermouse",
+                           color: .accentColor, value: \.isMouseMode) { model.controller?.toggleMouseModeAction() }
                 Divider()
                     .frame(height: 26)
                     .opacity(0.45)
-
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.circle")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(model.isForwardingEnabled ? Color.green : Color.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("启用遥控器控制")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text(model.isForwardingEnabled ? "按键会实时控制你的 Mac" : "已暂停响应遥控器按键")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 6)
-                    Toggle("", isOn: forwardingBinding)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .focusEffectDisabled()
-                }
-                .frame(maxWidth: .infinity)
+                modeToggle("启用遥控器控制", detail: model.isForwardingEnabled ? "按键会实时控制你的 Mac" : "已暂停响应遥控器按键",
+                           icon: "bolt.circle", color: .green, value: \.isForwardingEnabled) { model.controller?.toggleEnabled() }
             }
 
             HStack(spacing: 8) {
@@ -2500,12 +2763,28 @@ struct SettingsRootView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
-        )
+        .settingsCard(radius: 14)
+    }
+
+    private func modeToggle(_ title: String, detail: String, icon: String, color: Color,
+                            value: KeyPath<BridgeViewModel, Bool>, toggle: @escaping () -> Void) -> some View {
+        let binding = Binding(get: { model[keyPath: value] }, set: { if $0 != model[keyPath: value] { toggle() } })
+        return HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(binding.wrappedValue ? color : Color.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 12.5, weight: .medium))
+                Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 6)
+            Toggle("", isOn: binding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .focusEffectDisabled()
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func statusPill(color: Color, text: String) -> some View {
@@ -2523,24 +2802,15 @@ struct SettingsRootView: View {
         .clipShape(Capsule())
     }
 
-    private func keyRow(code: String, label: String) -> some View {
+    private func keyRow(_ key: RemoteKeySection.Key) -> some View {
+        let code = key.code
         let mapping = model.keymap[code]
         let matchedPresetID = mapping.flatMap { current in
             KeymapStore.presets.first(where: { $0.matches(current) })?.id
         }
         let selectedTag = matchedPresetID ?? -1
         let isRecording = recorder.recordingCode == code
-        let customShortcutSummary: String? = {
-            guard selectedTag == -1, let mapping else { return nil }
-            let kind = mapping.type.lowercased()
-            if kind == "double_modifier", let mod = mapping.modifiers?.first {
-                return KeymapStore.formatDoubleModifier(mod)
-            }
-            if kind == "key", let keyCode = mapping.keyCode {
-                return KeymapStore.formatShortcut(keyCode: keyCode, modifiers: mapping.modifiers ?? [])
-            }
-            return nil
-        }()
+        let customShortcutSummary = selectedTag == -1 ? mapping?.shortcutTitle : nil
 
         let binding = Binding<Int>(
             get: { selectedTag },
@@ -2550,7 +2820,7 @@ struct SettingsRootView: View {
                       let preset = KeymapStore.presets.first(where: { $0.id == newTag }) else {
                     return
                 }
-                model.onPresetSelected?(code, preset)
+                model.controller?.updateKeyMapping(code: code, preset: preset)
             }
         )
 
@@ -2558,13 +2828,13 @@ struct SettingsRootView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(code == "voice" ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055))
-                Image(systemName: symbolName(for: code))
+                Image(systemName: key.symbol)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(code == "voice" ? Color.accentColor : Color.secondary)
             }
             .frame(width: 28, height: 28)
 
-            Text(label)
+            Text(key.title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
                 .frame(width: 118, alignment: .leading)
@@ -2588,12 +2858,7 @@ struct SettingsRootView: View {
 
             Button {
                 recorder.toggleRecording(for: code) { recorded in
-                    switch recorded {
-                    case .keyCombo(let keyCode, let modifiers):
-                        model.onCustomShortcutSelected?(code, keyCode, modifiers)
-                    case .doubleModifier(let modifier):
-                        model.onDoubleModifierSelected?(code, modifier)
-                    }
+                    model.controller?.updateShortcut(code: code, recorded: recorded)
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -2619,26 +2884,6 @@ struct SettingsRootView: View {
         .padding(.vertical, 7)
     }
 
-    private func symbolName(for code: String) -> String {
-        switch code {
-        case "0x0042": return "arrow.up"
-        case "0x0043": return "arrow.down"
-        case "0x0044": return "arrow.left"
-        case "0x0045": return "arrow.right"
-        case "0x0041": return "checkmark.circle"
-        case "0x0224": return "arrow.uturn.backward"
-        case "0x0223": return "house"
-        case "0x00E9": return "speaker.wave.3"
-        case "0x00EA": return "speaker.wave.1"
-        case "0x00E2": return "speaker.slash"
-        case "0x0077": return "play.rectangle"
-        case "0x0078": return "forward.end"
-        case "0x0189": return "computermouse"
-        case "0x019E": return "power"
-        case "voice": return "mic.fill"
-        default: return "circle"
-        }
-    }
 }
 
 final class SettingsWindowController: NSWindowController {
@@ -2668,14 +2913,15 @@ final class SettingsWindowController: NSWindowController {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let statusMenuItem = NSMenuItem(title: "正在连接遥控器...", action: nil, keyEquivalent: "")
-    private let lastKeyMenuItem = NSMenuItem(title: "最近操作：暂无", action: nil, keyEquivalent: "")
-    private lazy var recoverDictationItem = NSMenuItem(title: "复制未确认输入的听写", action: #selector(copyUnconfirmedDictation), keyEquivalent: "")
-    private lazy var retryDictationItem = NSMenuItem(title: "常用词重识别上一句…", action: #selector(retryLastDictation), keyEquivalent: "")
-    private lazy var enabledMenuItem = NSMenuItem(title: "启用遥控器控制", action: #selector(toggleEnabled), keyEquivalent: "")
-    private lazy var mouseModeMenuItem = NSMenuItem(title: "飞鼠鼠标模式", action: #selector(toggleMouseModeAction), keyEquivalent: "m")
-    private lazy var accessibilityMenuItem = NSMenuItem(title: "授予辅助功能权限...", action: #selector(requestAccessibility), keyEquivalent: "")
-    private lazy var launchAtLoginMenuItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+    private lazy var statusMenuItem = menuItem("正在连接遥控器...", icon: "dot.radiowaves.left.and.right")
+    private lazy var lastKeyMenuItem = menuItem("最近操作：暂无", icon: "clock")
+    private lazy var recoverDictationItem = menuItem("复制待取回的听写", #selector(copyUnconfirmedDictation))
+    private lazy var correctDictationItem = menuItem("修改上一句听写…", #selector(editLastDictation))
+    private lazy var retryDictationItem = menuItem("常用词重识别上一句…", #selector(retryLastDictation))
+    private lazy var enabledMenuItem = menuItem("启用遥控器控制", #selector(toggleEnabled), icon: "bolt.circle")
+    private lazy var mouseModeMenuItem = menuItem("飞鼠鼠标模式", #selector(toggleMouseModeAction), icon: "computermouse", key: "m")
+    private lazy var accessibilityMenuItem = menuItem("授予辅助功能权限...", #selector(requestAccessibility), icon: "lock.shield")
+    private lazy var launchAtLoginMenuItem = menuItem("开机自动启动", #selector(toggleLaunchAtLogin), icon: "sunrise")
 
     private let viewModel = BridgeViewModel()
     private lazy var settingsWindowController = SettingsWindowController(viewModel: viewModel)
@@ -2683,9 +2929,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let modeHUD = ModeHUDPanel()
     private let voiceOverlay = RemoteVoiceOverlayController()
 
-    private var keymap: [String: KeyMapping] = [:]
-    private var isForwardingEnabled = true
-    private var isMouseMode = true
     private var lastTrustedState: Bool?
     private let keyMonitor = RemoteKeyMonitor()
     private let voiceMonitor = VoiceButtonMonitor()
@@ -2695,40 +2938,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictationPhase = DictationPhase.idle
     private var dictationStartDate: Date?
     private var lastDictationStop: Date?
-    private var queuedDictationPress: Date?
+    private var queuedDictationPress: (date: Date, code: String)?
+    private var dictationPressCode: String?
     private var consumingDictationBack = false
+    private var consumingBindingKey = false
     private var lastAudioAt = Date()
     private var dictationGeneration = 0
     private var inputGeneration = 0
     private var pendingInput: Task<Void, Never>?
+    private var destinations: [Int: DictationTarget.Destination] = [:]
     private struct RecentDictation {
         let turn: Int
         let segments: [DictationSegment]
+        let style: DictationTextStyle
+        let expires = ContinuousClock.now + DictationRecovery.lifetime
         var original: String
         var insertion: DictationTarget.Insertion?
+        var beforeCorrection: String?
         var lastPrompt: String?
         var candidate: String?
     }
     private var recent: RecentDictation?
     private var retryTask: Task<Void, Never>?
     private var deliveringTurn: Int?
+    private var dictationBusy: Bool { dictationPhase != .idle || dictation.isProcessing || deliveringTurn != nil }
     private var vocabulary: DictationVocabulary {
         DictationVocabulary(UserDefaults.standard.string(forKey: DictationVocabulary.key) ?? DictationVocabulary.initial)
     }
     private var canRetryLastDictation: Bool { recent?.segments.isEmpty == false && vocabulary.prompt != nil }
-    private var unconfirmedText: [String] = []
-    private var dictationTimeoutTimer: Timer?
+    private var recovery = DictationRecovery()
+    private var correctionPanel: NSPanel?
+    private var dictationTimeoutTimer: Timer? { willSet { dictationTimeoutTimer?.invalidate() } }
     private var accessibilityPollTimer: Timer?
+
+    private static let duplicateLaunch = Notification.Name("com.marzer.chromecast-remote-bridge.duplicateLaunch")
+    private var forwardingLock: FileHandle?
+
+    @objc private func duplicateDidLaunch(_ notification: Notification) {
+        if !dictationBusy && voiceOverlay.model.state == .hidden { voiceOverlay.present(.notice("遥控器控制已在运行")) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        do { forwardingLock = try AppPaths.acquireForwardingLock() }
+        catch {
+            if let error = error as? POSIXError, error.code == .EWOULDBLOCK {
+                DistributedNotificationCenter.default().post(name: Self.duplicateLaunch, object: nil)
+            }
+            NSApp.terminate(nil)
+            return
+        }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(duplicateDidLaunch(_:)), name: Self.duplicateLaunch, object: nil)
         _ = QwenModelStore.fast
         _ = QwenModelStore.accurate
-        keymap = KeymapStore.loadOrCreate()
+        viewModel.keymap = KeymapStore.loadOrCreate()
+        if let warning = KeymapStore.loadWarning { viewModel.lastSignalSummary = warning }
 
         setupMenuBar()
-        setupSettingsWindow()
+        viewModel.controller = self
         setupMonitors()
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionBecameInactive), name: name, object: nil)
+        }
 
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: true)
         lastTrustedState = trusted
@@ -2736,13 +3007,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusUI()
         modeHUD.show(message: "🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键 · 按右下角信号源键切普通模式）")
 
-        accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.keyMonitor.retryAfterPermissionChange()
             self?.refreshStatusUI()
         }
+        accessibilityPollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard forwardingLock != nil else { return }
+        DistributedNotificationCenter.default().removeObserver(self, name: Self.duplicateLaunch, object: nil)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         accessibilityPollTimer?.invalidate()
         cancelDictation()
         mouseController.stopMoving()
@@ -2751,117 +3027,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         BridgeLogger.shared.log("ChromecastRemoteBridge 已退出")
     }
 
+    private func menuItem(_ title: String, _ action: Selector? = nil, icon: String? = nil, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if action != nil { item.target = self }
+        if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
+        return item
+    }
+
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarIcon()
 
-        let menu = NSMenu()
-        recoverDictationItem.target = self
-        recoverDictationItem.isHidden = true
-        retryDictationItem.target = self
-        retryDictationItem.isHidden = true
+        for item in [correctDictationItem, retryDictationItem, recoverDictationItem] { item.isHidden = true }
         statusMenuItem.isEnabled = false
-        statusMenuItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: nil)
         lastKeyMenuItem.isEnabled = false
-        lastKeyMenuItem.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        enabledMenuItem.state = viewModel.isForwardingEnabled ? .on : .off
+        mouseModeMenuItem.state = viewModel.isMouseMode ? .on : .off
+        launchAtLoginMenuItem.state = (try? AppPaths.hasLoginItem()) == true ? .on : .off
 
-        let openSettingsItem = NSMenuItem(title: "偏好设置与按键映射...", action: #selector(openSettingsWindow), keyEquivalent: ",")
-        openSettingsItem.target = self
-        openSettingsItem.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
-
-        enabledMenuItem.target = self
-        enabledMenuItem.state = isForwardingEnabled ? .on : .off
-        enabledMenuItem.image = NSImage(systemSymbolName: "bolt.circle", accessibilityDescription: nil)
-
-        mouseModeMenuItem.target = self
-        mouseModeMenuItem.state = isMouseMode ? .on : .off
-        mouseModeMenuItem.image = NSImage(systemSymbolName: "computermouse", accessibilityDescription: nil)
-
-        accessibilityMenuItem.target = self
-        accessibilityMenuItem.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)
-
-        launchAtLoginMenuItem.target = self
-        launchAtLoginMenuItem.state = FileManager.default.fileExists(atPath: AppPaths.launchAgentURL.path) ? .on : .off
-        launchAtLoginMenuItem.image = NSImage(systemSymbolName: "sunrise", accessibilityDescription: nil)
-
-        let advancedItem = NSMenuItem(title: "高级", action: nil, keyEquivalent: "")
-        advancedItem.image = NSImage(systemSymbolName: "gearshape.2", accessibilityDescription: nil)
-        let advancedMenu = NSMenu()
-
-        let editKeymapItem = NSMenuItem(title: "编辑按键配置文件", action: #selector(openKeymapFile), keyEquivalent: "")
-        editKeymapItem.target = self
-        editKeymapItem.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
-
-        let reloadKeymapItem = NSMenuItem(title: "重新载入配置", action: #selector(reloadKeymap), keyEquivalent: "")
-        reloadKeymapItem.target = self
-        reloadKeymapItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-
-        let openLogItem = NSMenuItem(title: "查看运行日志", action: #selector(openLogFile), keyEquivalent: "")
-        openLogItem.target = self
-        openLogItem.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil)
-
-        advancedMenu.addItem(editKeymapItem)
-        advancedMenu.addItem(reloadKeymapItem)
-        advancedMenu.addItem(openLogItem)
-        advancedItem.submenu = advancedMenu
-
-        let quitItem = NSMenuItem(title: "退出遥控器助手", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
-
-        menu.addItem(statusMenuItem)
-        menu.addItem(lastKeyMenuItem)
-        menu.addItem(retryDictationItem)
-        menu.addItem(recoverDictationItem)
-        menu.addItem(.separator())
-        menu.addItem(openSettingsItem)
-        menu.addItem(mouseModeMenuItem)
-        menu.addItem(enabledMenuItem)
-        menu.addItem(accessibilityMenuItem)
-        menu.addItem(.separator())
-        menu.addItem(launchAtLoginMenuItem)
-        menu.addItem(advancedItem)
-        menu.addItem(.separator())
-        menu.addItem(quitItem)
-
+        let advanced = menuItem("高级", icon: "gearshape.2")
+        let submenu = NSMenu()
+        submenu.items = [
+            menuItem("编辑按键配置文件", #selector(openKeymapFile), icon: "doc.text"),
+            menuItem("重新载入配置", #selector(reloadKeymap), icon: "arrow.clockwise"),
+            menuItem("查看运行日志", #selector(openLogFile), icon: "terminal")
+        ]
+        advanced.submenu = submenu
+        let menu = NSMenu()
+        menu.items = [
+            statusMenuItem, lastKeyMenuItem, correctDictationItem, retryDictationItem, recoverDictationItem, .separator(),
+            menuItem("偏好设置与按键映射...", #selector(openSettingsWindow), icon: "slider.horizontal.3", key: ","),
+            mouseModeMenuItem, enabledMenuItem, accessibilityMenuItem, .separator(),
+            launchAtLoginMenuItem, advanced, .separator(), menuItem("退出遥控器助手", #selector(quitApp), icon: "power", key: "q")
+        ]
         statusItem.menu = menu
     }
 
-    private func setupSettingsWindow() {
-        viewModel.onRequestAccessibility = { [weak self] in
-            self?.requestAccessibility()
-        }
-        viewModel.onRequestInputMonitoring = { [weak self] in self?.requestInputMonitoring() }
-        viewModel.onToggleForwarding = { [weak self] in
-            self?.toggleEnabled()
-        }
-        viewModel.onToggleMouseMode = { [weak self] in
-            self?.toggleMouseMode(showHUD: true)
-        }
-        viewModel.onPresetSelected = { [weak self] code, preset in
-            self?.updateKeyMapping(code: code, preset: preset)
-        }
-        viewModel.onCustomShortcutSelected = { [weak self] code, keyCode, modifiers in
-            self?.updateCustomShortcutMapping(code: code, keyCode: keyCode, modifiers: modifiers)
-        }
-        viewModel.onDoubleModifierSelected = { [weak self] code, modifier in
-            self?.updateDoubleModifierMapping(code: code, modifier: modifier)
-        }
-        viewModel.onOpenKeymapFile = { [weak self] in
-            self?.openKeymapFile()
-        }
-        viewModel.onTestMute = { [weak self] in
-            self?.runMuteTest()
-        }
-        viewModel.onResetDefaults = { [weak self] in
-            self?.resetDefaultKeymap()
-        }
+    private var pairedKeys: [String: UUID] = [:]
+
+    fileprivate func chooseMicrophone(_ id: UUID) {
+        viewModel.awaitingKeyBinding = false
+        voiceMonitor.selectDevice(id)
+    }
+
+    fileprivate func beginKeyBinding() { viewModel.awaitingKeyBinding.toggle() }
+
+    private func keyMatchesMicrophone() -> Bool {
+        ChromecastRemote.keyMatchesMicrophone(source: keyMonitor.sourceIdentity, microphone: voiceMonitor.activeDevice,
+                                             paired: pairedKeys, keyCount: keyMonitor.readyIdentities.count,
+                                             voiceCount: voiceMonitor.availableDevices.count)
     }
 
     private func setupMonitors() {
+        voiceMonitor.onDevicesChanged = { [weak self] devices in self?.viewModel.voiceDevices = devices }
+        keyMonitor.onRemoteWake = { [weak self] in self?.voiceMonitor.remoteDidWake() }
         keyMonitor.onStatusChanged = { [weak self] state in
-            self?.viewModel.keyState = state
-            self?.refreshStatusUI()
+            guard let self else { return }
+            self.viewModel.keyState = state
+            self.viewModel.keyDeviceCount = self.keyMonitor.readyIdentities.count
+            self.pairedKeys = self.pairedKeys.filter { self.keyMonitor.readyIdentities.contains($0.key) }
+            self.voiceMonitor.refreshDevices()
+            self.refreshStatusUI()
         }
 
         keyMonitor.onUsageReceived = { [weak self] usage, isRepeat in
@@ -2874,7 +3100,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         voiceMonitor.onConnectionChanged = { [weak self] ready in
             self?.viewModel.voiceConnected = ready
+            self?.viewModel.activeVoice = self?.voiceMonitor.activeDevice
+            if !ready { self?.viewModel.awaitingKeyBinding = false }
             self?.refreshStatusUI()
+        }
+        voiceMonitor.onFirstAudio = { [weak self] in
+            guard let self, self.dictationPhase == .recording else { return }
+            self.voiceOverlay.showRecording()
+            self.viewModel.lastSignalSummary = "遥控器麦克风 → 正在聆听..."
         }
         voiceMonitor.onVoicePressed = { [weak self] in
             self?.handleVoiceButton()
@@ -2884,35 +3117,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleVoiceButtonRelease()
         }
 
-        voiceMonitor.onStreamEnded = { [weak self] in
-            self?.stopRemoteDictation()
+        voiceMonitor.onStreamEnded = { [weak self] interruption in
+            self?.stopRemoteDictation(interruption: interruption)
         }
 
+        dictation.onCapacityReached = { [weak self] in self?.stopRemoteDictation(interruption: "待识别录音已满") }
+        dictation.onSetupRequired = { [weak self] in self?.stopRemoteDictation(interruption: $0) }
         dictation.onPreview = { [weak self] text in
             guard let self, self.dictationPhase == .recording else { return }
             self.voiceOverlay.updateTranscript(text, stablePrefix: self.dictation.stablePrefix)
         }
 
-        voiceOverlay.onFinishAndPaste = { [weak self] in
+        voiceOverlay.model.onFinishAndPaste = { [weak self] in
             self?.stopRemoteDictation()
         }
-        voiceOverlay.onCancel = { [weak self] in self?.cancelCurrentRecording() }
-        voiceOverlay.onRetry = { [weak self] in self?.retryLastDictation() }
-        voiceOverlay.onKeep = { [weak self] in
+        voiceOverlay.model.onCancel = { [weak self] in self?.cancelCurrentRecording() }
+        voiceOverlay.model.onRetry = { [weak self] in self?.retryLastDictation() }
+        voiceOverlay.model.onModelDownload = { [weak self] proposed in
+            guard let self else { return }
+            guard let model = QwenModelStore.suggestedDownload(preferred: proposed, store: QwenModelStore.store(for:)) else {
+                self.voiceOverlay.present(.notice("本地模型已就绪，按语音键重试"))
+                return
+            }
+            self.viewModel.downloadToShow = model
+            QwenModelStore.store(for: model).downloadForDictation()
+            self.voiceOverlay.hideImmediately()
+            self.openSettingsWindow()
+        }
+        voiceOverlay.model.onKeep = { [weak self] in
             self?.cancelRetry()
             self?.voiceOverlay.hideImmediately()
         }
-        voiceOverlay.onReplace = { [weak self] in self?.replaceWithCandidate() }
-        voiceOverlay.onCopyCandidate = { [weak self] in
-            guard let self, let text = self.recent?.candidate else { return }
-            if self.copyDictation(text) { self.voiceOverlay.showNotice("已复制新结果") }
+        voiceOverlay.model.onReplace = { [weak self] in self?.replaceWithCandidate() }
+        voiceOverlay.model.onCopyCandidate = { [weak self] in
+            guard let self else { return }
+            self.expireDictation()
+            guard let text = self.recent?.candidate else { return }
+            if self.copyDictation(text) { self.voiceOverlay.present(.notice("已复制新结果")) }
             else { self.showCandidate(note: "复制失败，请重试") }
         }
-        voiceOverlay.onCopy = { [weak self] text, dispatched in
-            guard let self, self.copyDictation(text) else { return }
-            if !dispatched, let index = self.unconfirmedText.lastIndex(of: text) { self.unconfirmedText.remove(at: index) }
-            self.recoverDictationItem.isHidden = self.unconfirmedText.isEmpty
-            self.voiceOverlay.hideImmediately()
+        voiceOverlay.model.onChooseCaret = { [weak self] turn in
+            guard let self else { return }
+            self.expireDictation()
+            guard let entry = self.recovery.entries.first(where: { $0.turn == turn }) else { return }
+            let destination = DictationTarget.Destination.capture()
+            self.voiceOverlay.showWriting(entry.text)
+            self.queueDictationResult(turn) { bridge, epoch in
+                let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination) { bridge.inputGeneration == epoch }
+                guard bridge.inputGeneration == epoch else { return }
+                if delivery == .confirmed {
+                    bridge.recovery.remove(turn: turn)
+                    bridge.voiceOverlay.showCompleted(entry.text, canRetry: false)
+                } else {
+                    if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
+                    bridge.voiceOverlay.showRecovery(turn: turn, reason: delivery == .dispatched ? .dispatched : .unconfirmed)
+                }
+            }
+        }
+        voiceOverlay.model.onCopy = { [weak self] turn in
+            guard let self else { return }
+            self.expireDictation()
+            guard let entry = self.recovery.entries.first(where: { $0.turn == turn }), self.copyDictation(entry.text) else { return }
+            self.recovery.remove(turn: turn)
+            self.refreshStatusUI()
+            self.voiceOverlay.dismissUnconfirmed()
         }
 
         keyMonitor.start()
@@ -2920,6 +3188,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleHIDUsage(_ usage: UInt16, isRepeat: Bool) {
+        if consumingBindingKey && usage == 0x0041 { return }
+        if viewModel.awaitingKeyBinding {
+            if usage == 0x0041, !isRepeat, let key = keyMonitor.sourceIdentity, let mic = voiceMonitor.activeDevice {
+                pairedKeys = pairedKeys.filter { $0.value != mic }
+                pairedKeys[key] = mic
+                consumingBindingKey = true
+                viewModel.awaitingKeyBinding = false
+                voiceOverlay.present(.notice("已关联这只遥控器"))
+            }
+            return
+        }
         if usage == 0x0224 {
             if consumingDictationBack { return }
             if !isRepeat, dictationPhase == .recording || dictationPhase == .authorizing {
@@ -2929,8 +3208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         let codeKey = String(format: "0x%04X", usage)
-        let defaultName = KeymapStore.orderedKeys.first(where: { $0.code == codeKey })?.defaultLabel ?? codeKey
-        guard let mapping = keymap[codeKey] else {
+        let defaultName = KeymapStore.keyLabel(for: codeKey)
+        guard let mapping = viewModel.keymap[codeKey] else {
             let summary = "\(defaultName) (\(codeKey)) → 未配置"
             viewModel.lastSignalSummary = summary
             lastKeyMenuItem.title = "最近按键：\(summary)"
@@ -2944,197 +3223,141 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 任何时候按下绑定为「切换鼠标模式」的按键
         if mapping.type.lowercased() == "mode_toggle" {
             if isRepeat { return }
-            guard isForwardingEnabled else {
+            guard viewModel.isForwardingEnabled else {
                 viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → 跳过：转发已暂停"
                 refreshStatusUI()
                 return
             }
             toggleMouseMode(showHUD: true)
-            viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(isMouseMode ? "已进入鼠标模式" : "已切回普通模式")"
+            viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(viewModel.isMouseMode ? "已进入鼠标模式" : "已切回普通模式")"
             lastKeyMenuItem.title = "最近按键：\(viewModel.lastSignalSummary)"
             refreshStatusUI()
             return
         }
 
-        let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: false)
-
         // 鼠标模式下接管方向键、OK、返回键
-        if isMouseMode {
-            switch usage {
-            case 0x0042, 0x0043, 0x0044, 0x0045:
-                if isRepeat { return } // 60fps 平滑移指针由 MouseModeController 自行驱动
-                let dir: (CGFloat, CGFloat, String) = switch usage {
-                case 0x0042: (0, -1, "光标上移")
-                case 0x0043: (0, 1, "光标下移")
-                case 0x0044: (-1, 0, "光标左移")
-                default: (1, 0, "光标右移")
-                }
-                let outcome = !isForwardingEnabled ? "跳过：转发已暂停" : (!trusted ? "跳过：辅助功能未授权" : dir.2)
-                viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(outcome)"
-                lastKeyMenuItem.title = "最近按键：\(viewModel.lastSignalSummary)"
-                BridgeLogger.shared.log("鼠标模式 \(codeKey) -> \(outcome)")
-                refreshStatusUI()
-                if isForwardingEnabled && trusted {
-                    mouseController.startMoving(dx: dir.0, dy: dir.1)
-                }
-                return
-
-            case 0x0041:
-                if isRepeat { return }
-                let outcome = !isForwardingEnabled ? "跳过：转发已暂停" : (!trusted ? "跳过：辅助功能未授权" : "鼠标左键点击")
-                viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(outcome)"
-                lastKeyMenuItem.title = "最近按键：\(viewModel.lastSignalSummary)"
-                BridgeLogger.shared.log("鼠标模式 \(codeKey) -> \(outcome)")
-                refreshStatusUI()
-                if isForwardingEnabled && trusted {
-                    mouseController.postLeftClick()
-                }
-                return
-
-            case 0x0224:
-                if isRepeat { return }
-                let outcome = !isForwardingEnabled ? "跳过：转发已暂停" : (!trusted ? "跳过：辅助功能未授权" : "鼠标右键点击")
-                viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(outcome)"
-                lastKeyMenuItem.title = "最近按键：\(viewModel.lastSignalSummary)"
-                BridgeLogger.shared.log("鼠标模式 \(codeKey) -> \(outcome)")
-                refreshStatusUI()
-                if isForwardingEnabled && trusted {
-                    mouseController.postRightClick()
-                }
-                return
-
-            default:
-                break
-            }
-        }
-
-        if mapping.type.lowercased() == "remote_dictation" {
-            if !isForwardingEnabled {
-                viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → 跳过：转发已暂停"
-                refreshStatusUI()
-                return
-            }
-            if !isRepeat {
-                toggleRemoteDictation()
-            }
-            return
-        }
-
-        if isRepeat && (mapping.repeatable != true) {
-            return
-        }
-
-        let outcome: String
-        if !isForwardingEnabled {
-            outcome = "跳过：转发已暂停"
-        } else if !trusted {
-            outcome = "跳过：辅助功能未授权"
+        if viewModel.isMouseMode, let action = mouseController.action(for: usage) {
+            if isRepeat { return } // 60fps 平滑移指针由 MouseModeController 自行驱动
+            forward(mapping, code: codeKey, isRepeat: false, mouseAction: action)
         } else {
-            outcome = "已转发"
-        }
-
-        viewModel.lastSignalSummary = "\(mapping.label) (\(codeKey)) → \(outcome)"
-        lastKeyMenuItem.title = "最近按键：\(mapping.label) (\(codeKey))"
-        if !isRepeat {
-            BridgeLogger.shared.log("收到按键 \(codeKey) (\(mapping.label)) -> \(outcome)")
-        }
-        refreshStatusUI()
-
-        if isForwardingEnabled && trusted {
-            SystemEventPoster.perform(mapping)
+            forward(mapping, code: codeKey, isRepeat: isRepeat)
         }
     }
 
     private func handleHIDUsageRelease(_ usage: UInt16) {
+        if usage == 0x0041 && consumingBindingKey { consumingBindingKey = false; return }
+        handleDictationRelease(code: String(format: "0x%04X", usage))
         if usage == 0x0224 { consumingDictationBack = false }
-        if usage == 0x0042 || usage == 0x0043 || usage == 0x0044 || usage == 0x0045 {
-            mouseController.stopMoving()
-        }
+        if (0x0042...0x0045).contains(usage) { mouseController.stopMoving() }
     }
 
     private func handleVoiceButton() {
-        guard let mapping = keymap["voice"] else { return }
+        guard let mapping = viewModel.keymap["voice"] else { return }
         if mapping.type.lowercased() == "mode_toggle" {
-            if isForwardingEnabled {
-                toggleMouseMode(showHUD: true)
-            }
-            return
-        }
-        if mapping.type.lowercased() == "remote_dictation" {
-            guard isForwardingEnabled else {
-                viewModel.lastSignalSummary = "\(mapping.label) (voice) → 跳过：转发已暂停"
-                refreshStatusUI()
-                return
-            }
-            toggleRemoteDictation()
-            return
-        }
-
-        let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: false)
-        let outcome: String
-        if !isForwardingEnabled {
-            outcome = "跳过：转发已暂停"
-        } else if !trusted {
-            outcome = "跳过：辅助功能未授权"
+            if viewModel.isForwardingEnabled { toggleMouseMode(showHUD: true) }
         } else {
-            outcome = "已转发"
-        }
-
-        viewModel.lastSignalSummary = "\(mapping.label) (voice) → \(outcome)"
-        lastKeyMenuItem.title = "最近按键：\(mapping.label) (voice)"
-        BridgeLogger.shared.log("收到语音键 -> \(outcome)")
-        refreshStatusUI()
-
-        if isForwardingEnabled && trusted {
-            SystemEventPoster.perform(mapping)
+            forward(mapping, code: "voice", isRepeat: false)
         }
     }
 
+    private func forward(_ mapping: KeyMapping, code: String, isRepeat: Bool,
+                         mouseAction: MouseModeController.Action? = nil) {
+        let name = "\(mapping.label) (\(code))"
+        if mouseAction == nil, mapping.type.lowercased() == "remote_dictation" {
+            if !viewModel.isForwardingEnabled {
+                viewModel.lastSignalSummary = "\(name) → 跳过：转发已暂停"
+                refreshStatusUI()
+            } else if !isRepeat {
+                guard code == "voice" || keyMatchesMicrophone() else {
+                    voiceOverlay.present(.notice("请在设置中关联当前语音遥控器的按键"))
+                    return
+                }
+                toggleRemoteDictation(code: code)
+            }
+            return
+        }
+        guard !isRepeat || mapping.repeatable == true else { return }
+        let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: false)
+        let outcome: String
+        if !viewModel.isForwardingEnabled { outcome = "跳过：转发已暂停" }
+        else if mouseAction == nil && mapping.type.lowercased() == "none" { outcome = "不响应" }
+        else if !trusted { outcome = "跳过：辅助功能未授权" }
+        else if let mouseAction { mouseAction.perform(); outcome = mouseAction.label }
+        else { outcome = SystemEventPoster.perform(mapping) ? "已转发" : "按键配置无效" }
+
+        viewModel.lastSignalSummary = "\(name) → \(outcome)"
+        lastKeyMenuItem.title = "最近按键：\(viewModel.lastSignalSummary)"
+        if !isRepeat {
+            let source = mouseAction != nil ? "鼠标模式 \(code)" : (code == "voice" ? "收到语音键" : "收到按键 \(code) (\(mapping.label))")
+            BridgeLogger.shared.log("\(source) -> \(outcome)")
+        }
+        refreshStatusUI()
+    }
+
     private func handleVoiceButtonRelease() {
-        guard keymap["voice"]?.type.lowercased() == "remote_dictation", let start = dictationStartDate else { return }
+        handleDictationRelease(code: "voice")
+    }
+
+    private func handleDictationRelease(code: String) {
+        if let queued = queuedDictationPress, queued.code == code, Date().timeIntervalSince(queued.date) >= 0.45 {
+            queuedDictationPress = nil
+        }
+        guard dictationPressCode == code, let start = dictationStartDate else { return }
+        dictationPressCode = nil
         // 按住超过 0.45 秒后松开：自动结束录音并上屏；短按则保持持续聆听直到再次按语音键
         if Date().timeIntervalSince(start) >= 0.45 {
             stopRemoteDictation()
-        } else if dictationPhase == .recording {
+        } else if code == "voice", dictationPhase == .recording {
             // HTT 松键会关闭物理音频流；短按听写需要显式开启后续采集。
             if !voiceMonitor.startMicrophone() { stopRemoteDictation() }
         }
     }
 
-    private func toggleRemoteDictation() {
+    private func toggleRemoteDictation(code: String) {
         switch dictationPhase {
-        case .idle: startRemoteDictation()
+        case .idle: startRemoteDictation(code: code)
         case .recording: stopRemoteDictation()
         case .authorizing: cancelCurrentRecording()
-        case .draining: queuedDictationPress = queuedDictationPress == nil ? Date() : nil
+        case .draining: queuedDictationPress = queuedDictationPress == nil ? (Date(), code) : nil
         }
     }
 
-    private func startRemoteDictation(at press: Date = Date()) {
-        guard isForwardingEnabled else { return }
+    private func startRemoteDictation(at press: Date = Date(), code: String) {
+        guard viewModel.isForwardingEnabled else { return }
+        guard dictation.canBegin else {
+            voiceOverlay.present(.notice("正在处理前面的录音，请稍后再说"))
+            return
+        }
         guard SystemEventPoster.isAccessibilityTrusted() else {
-            voiceOverlay.showFailed("请先授予辅助功能权限，以便输入听写文字")
+            voiceOverlay.present(.failed("请先授予辅助功能权限，以便输入听写文字"))
             return
         }
         cancelRetry()
         dictationPhase = .authorizing
         dictationStartDate = press
+        dictationPressCode = code
         let pause = lastDictationStop.map { press.timeIntervalSince($0) }
         dictationGeneration += 1
         let epoch = dictationGeneration
         voiceOverlay.showPreparing()
-        dictationManager.prepare { [weak self] ready, message in
+        dictationManager.prepare { [weak self] message, hint in
             guard let self, self.dictationGeneration == epoch, self.dictationPhase == .authorizing else { return }
-            guard ready else {
+            if let message {
                 self.dictationPhase = .idle
                 self.dictationStartDate = nil
-                self.voiceOverlay.showFailed(message ?? "遥控器麦克风未连接")
+                self.viewModel.lastSignalSummary = message
+                if hint == .none { self.voiceOverlay.present(.notice(message)) }
+                else { self.voiceOverlay.showSpeechFailure(message, hint: hint) }
                 return
             }
             let vocabulary = self.vocabulary
             let terms = vocabulary.firstPassTerms(enabled: UserDefaults.standard.bool(forKey: DictationVocabulary.firstPassKey))
-            self.dictation.begin(keepingAudio: self.dictationManager.enhanced && vocabulary.prompt != nil, terms: terms) { [weak self] output, segments in
-                self?.completeRemoteDictation(output, segments: segments, turn: epoch, pause: pause)
+            let style = UserDefaults.standard.string(forKey: DictationTextStyle.key).flatMap(DictationTextStyle.init(rawValue:)) ?? .chat
+            let shortcuts = UserDefaults.standard.data(forKey: DictationShortcut.key).map(DictationShortcut.saved) ?? []
+            var expansion: String?
+            self.dictation.begin(keepingAudio: self.dictationManager.enhanced && vocabulary.prompt != nil, terms: terms, style: style,
+                                 onRawFinal: { expansion = DictationShortcut.expansion(for: $0, in: shortcuts) }) { [weak self] output, segments in
+                self?.completeRemoteDictation(output, segments: segments, turn: epoch, pause: pause, style: style, expansion: expansion)
             }
             self.voiceMonitor.onAudioSamples = { [weak self] samples in
                 guard let self, !samples.isEmpty else { return }
@@ -3147,14 +3370,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.dictation.abandonUnopenedTurn()
                 self.dictationPhase = .idle
                 self.dictationStartDate = nil
-                self.voiceOverlay.showFailed("遥控器麦克风未连接")
+                self.voiceOverlay.present(.failed("遥控器麦克风未连接"))
                 return
             }
             self.dictationPhase = .recording
-            self.voiceOverlay.showRecording()
+            if self.voiceMonitor.hasReceivedAudio { self.voiceOverlay.showRecording() }
             self.dictationManager.warmUp()
             self.lastAudioAt = Date()
-            self.viewModel.lastSignalSummary = "遥控器麦克风 → 正在聆听..."
+            self.viewModel.lastSignalSummary = self.voiceMonitor.hasReceivedAudio ? "遥控器麦克风 → 正在聆听..." : "正在等待遥控器音频"
             self.lastKeyMenuItem.title = "最近按键：🎙 遥控器听写中"
             BridgeLogger.shared.log("开始遥控器麦克风听写")
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -3166,13 +3389,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func stopRemoteDictation() {
+    private func stopRemoteDictation(interruption: String? = nil) {
         if dictationPhase == .authorizing { cancelCurrentRecording(); return }
+        if let interruption {
+            dictation.markInterrupted(interruption)
+            destinations.removeValue(forKey: dictationGeneration)
+        }
         guard dictationPhase == .recording else { return }
         dictationPhase = .draining
         lastDictationStop = Date()
+        if interruption == nil { destinations[dictationGeneration] = DictationTarget.Destination.capture() }
         dictationStartDate = nil
-        dictationTimeoutTimer?.invalidate()
         dictationTimeoutTimer = nil
         voiceOverlay.showFinalizing()
         dictation.prepareToFinish()
@@ -3185,7 +3412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if commit { dictation.finish() }
         if let press = queuedDictationPress {
             queuedDictationPress = nil
-            startRemoteDictation(at: press)
+            startRemoteDictation(at: press.date, code: press.code)
         }
     }
 
@@ -3198,7 +3425,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceOverlay.hideImmediately()
         viewModel.lastSignalSummary = "已取消这次听写"
         if recording {
-            dictationTimeoutTimer?.invalidate()
             dictationTimeoutTimer = nil
             dictation.cancelCurrent()
             voiceMonitor.onAudioSamples = nil
@@ -3216,10 +3442,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingInput = nil
         deliveringTurn = nil
         cancelRetry()
+        closeCorrection()
         recent = nil
+        recovery = DictationRecovery()
+        destinations.removeAll()
+        recoverDictationItem.isHidden = true
+        correctDictationItem.isHidden = true
         lastDictationStop = nil
         dictationStartDate = nil
-        dictationTimeoutTimer?.invalidate()
         dictationTimeoutTimer = nil
         dictation.cancel()
         dictationManager.cancel()
@@ -3231,52 +3461,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceOverlay.hideImmediately()
     }
 
-    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int, pause: TimeInterval?) {
-        guard isForwardingEnabled else { return }
+    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int, pause: TimeInterval?, style: DictationTextStyle, expansion: String? = nil) {
+        let destination = destinations.removeValue(forKey: turn)
+        dictation.clearIdlePreview()
+        guard viewModel.isForwardingEnabled else { return }
         let showStatus = dictationPhase == .idle && dictationGeneration == turn
         switch output {
-        case .failed(let message):
-            if showStatus { voiceOverlay.showFailed(message) }
-            viewModel.lastSignalSummary = message
+        case .failed(let message, let recovered, let containsPreview, let hint):
+            if let recovered {
+                recovery.save(recovered, turn: turn, incomplete: true)
+                if showStatus { voiceOverlay.showSpeechFailure(message, hint: hint, recoveredTurn: turn, containsPreview: containsPreview) }
+                queueDictationResult(turn) { bridge, _ in
+                    bridge.recent = RecentDictation(turn: turn, segments: [], style: style, original: recovered, insertion: nil)
+                    bridge.viewModel.lastSignalSummary = "\(message)，可从菜单取回已识别内容"
+                }
+            } else {
+                if showStatus { voiceOverlay.showSpeechFailure(message, hint: hint) }
+                viewModel.lastSignalSummary = message
+            }
         case .text(let text) where text.isEmpty:
-            if showStatus { voiceOverlay.showFailed("未识别到语音内容") }
+            if showStatus { voiceOverlay.present(.failed("未识别到语音内容")) }
             viewModel.lastSignalSummary = "遥控器麦克风 → 未识别到内容"
-        case .text(let text):
+        case .text(let transcript):
+            let text = expansion ?? transcript
             if showStatus { voiceOverlay.showWriting(text) }
-            let previous = pendingInput
-            let epoch = inputGeneration
-            deliveringTurn = turn
-            pendingInput = Task { @MainActor [weak self] in
-                await previous?.value
-                guard let self, self.inputGeneration == epoch else { return }
-                let continuing = self.recent.flatMap { last in
-                    DictationPunctuation.follows(turn: turn, previous: last.turn, pause: pause) ? last.insertion : nil
-                }
+            queueDictationResult(turn) { bridge, epoch in
+                let previousTurn = bridge.recent
+                let joinClauses = expansion == nil && style == .chat && previousTurn?.style == .chat && previousTurn.map {
+                    DictationPunctuation.follows(turn: turn, previous: $0.turn, pause: pause)
+                } == true
                 var receipt: DictationTarget.Insertion?
-                let delivery = await SystemEventPoster.pasteText(text, continuing: continuing, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
-                guard self.inputGeneration == epoch else { return }
-                if self.deliveringTurn == turn { self.deliveringTurn = nil }
-                self.cancelRetry()
-                self.recent = segments.isEmpty && receipt == nil ? nil : RecentDictation(turn: turn, segments: segments, original: text, insertion: receipt)
-                let canRetry = self.canRetryLastDictation
+                let delivery = await SystemEventPoster.pasteText(text, to: destination, after: previousTurn?.insertion, joinClauses: joinClauses,
+                                                                onConfirmed: { receipt = $0 }) { bridge.inputGeneration == epoch }
+                guard bridge.inputGeneration == epoch else { return }
+                bridge.recent = RecentDictation(turn: turn, segments: expansion == nil ? segments : [], style: expansion == nil ? style : .original, original: text, insertion: receipt)
+                let canRetry = bridge.canRetryLastDictation
                 if delivery == .confirmed {
-                    if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showCompleted(text, canRetry: canRetry) }
-                    self.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
+                    if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn { bridge.voiceOverlay.showCompleted(text, canRetry: canRetry) }
+                    bridge.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
                 } else {
-                    if delivery == .unconfirmed {
-                        self.unconfirmedText.append(text)
-                        self.recoverDictationItem.isHidden = false
+                    let remaining: String
+                    if case .interrupted(let suffix) = delivery { remaining = suffix } else { remaining = text }
+                    bridge.recovery.save(remaining, turn: turn)
+                    if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
+                        let reason: DictationRecovery.Reason = delivery == .needsCaret ? .chooseCaret : .unconfirmed
+                        bridge.voiceOverlay.showRecovery(turn: turn, reason: reason, canRetry: canRetry)
                     }
-                    if self.dictationPhase == .idle, self.dictationGeneration == turn {
-                        self.voiceOverlay.showUnconfirmed(text, dispatched: delivery == .dispatched, canRetry: canRetry)
-                    }
-                    self.viewModel.lastSignalSummary = delivery == .dispatched ? "听写文字已发送到当前光标" : "听写已保留，可从菜单复制"
+                    bridge.viewModel.lastSignalSummary = "写入未确认，可从菜单取回听写"
                 }
-                self.refreshStatusUI()
             }
         }
         BridgeLogger.shared.log("遥控器听写结束")
         refreshStatusUI()
+    }
+
+    private func queueDictationResult(_ turn: Int, apply: @escaping @MainActor (AppDelegate, Int) async -> Void) {
+        let previous = pendingInput
+        let epoch = inputGeneration
+        deliveringTurn = turn
+        pendingInput = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.inputGeneration == epoch else { return }
+            self.expireDictation()
+            self.cancelRetry()
+            await apply(self, epoch)
+            guard self.inputGeneration == epoch else { return }
+            if self.deliveringTurn == turn {
+                self.deliveringTurn = nil
+                self.pendingInput = nil
+            }
+            self.refreshStatusUI()
+        }
     }
 
     private func cancelRetry() {
@@ -3284,19 +3539,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         retryTask = nil
     }
 
+    @objc private func sessionBecameInactive(_ note: Notification) {
+        cancelDictation()
+        refreshStatusUI()
+    }
+
+    private func closeCorrection() {
+        correctionPanel?.close()
+        correctionPanel = nil
+    }
+
+    private func expireDictation(at now: ContinuousClock.Instant = .now) {
+        recovery.expire(at: now)
+        if let last = recent, last.expires <= now {
+            cancelRetry()
+            recent = nil
+            switch voiceOverlay.model.state {
+            case .review, .retrying, .completed: voiceOverlay.hideImmediately()
+            default: break
+            }
+        }
+        if let turn = voiceOverlay.model.state.recoveryTurn, !recovery.entries.contains(where: { $0.turn == turn }) {
+            voiceOverlay.dismissUnconfirmed()
+        }
+    }
+
+    @objc private func editLastDictation() {
+        if let correctionPanel, correctionPanel.contentView != nil {
+            correctionPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        expireDictation()
+        guard !dictationBusy, let last = recent else { return }
+        cancelRetry()
+        closeCorrection()
+        let turn = last.turn
+        let panel = DictationCorrectionPanel(text: last.original, beforeCorrection: last.beforeCorrection, hasInsertion: last.insertion != nil, apply: { [weak self] text in
+            self?.closeCorrection()
+            Task { @MainActor in
+                guard let self else { return }
+                self.expireDictation()
+                if self.recent?.turn == turn, self.retryTask == nil, !self.dictationBusy {
+                    if text != self.recent?.original { self.recovery.save(text, turn: turn) }
+                    self.applyCorrection(text, turn: turn)
+                }
+                else {
+                    self.recovery.save(text, turn: turn)
+                    self.voiceOverlay.showRecovery(turn: turn, reason: .unconfirmed)
+                    self.refreshStatusUI()
+                }
+            }
+        }, copy: { [weak self] text in
+            guard let self else { return }
+            self.expireDictation()
+            guard self.copyDictation(text) else { return }
+            self.recovery.remove(turn: turn)
+            self.closeCorrection()
+            self.voiceOverlay.present(.notice("已复制修订"))
+            self.refreshStatusUI()
+        }, cancel: { [weak self] in self?.closeCorrection() })
+        correctionPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func retryLastDictation() {
-        guard retryTask == nil, dictationPhase == .idle, !dictation.isProcessing, deliveringTurn == nil, let last = recent, !last.segments.isEmpty else { return }
+        expireDictation()
+        guard retryTask == nil, !dictationBusy, let last = recent, !last.segments.isEmpty else { return }
         let words = vocabulary
-        guard let prompt = words.prompt else { voiceOverlay.showNotice("请先设置听写常用词"); return }
+        guard let prompt = words.prompt else { voiceOverlay.present(.notice("请先设置听写常用词")); return }
         if last.lastPrompt == prompt, last.candidate != nil { showCandidate(); return }
-        voiceOverlay.showRetrying()
+        voiceOverlay.present(.retrying)
         retryTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await DictationPipeline.retry(last.segments, vocabulary: words, decode: self.dictationManager.retry)
+            let result = await DictationPipeline.retry(last.segments, vocabulary: words, style: last.style, decode: self.dictationManager.retry)
+            self.expireDictation()
             guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
             self.retryTask = nil
             switch result {
-            case .failed(let message): self.voiceOverlay.showFailed(message)
+            case .failed(let message, _, _, let hint): self.voiceOverlay.showSpeechFailure(message, hint: hint)
             case .text(let text):
                 self.recent?.candidate = text
                 self.recent?.lastPrompt = prompt
@@ -3307,60 +3627,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showCandidate(note: String? = nil) {
         guard let last = recent, let candidate = last.candidate else { return }
-        guard candidate != last.original else { voiceOverlay.showNotice("重识别结果与原句一致"); return }
+        guard candidate != last.original else { voiceOverlay.present(.notice("重识别结果与原句一致")); return }
         let canReplace = last.insertion?.canReplace == true
-        voiceOverlay.showReview(original: last.original, candidate: candidate, canReplace: canReplace,
-                                note: note ?? (canReplace ? nil : "原输入位置未确认，可复制新结果。"))
+        voiceOverlay.present(.review(original: last.original, candidate: candidate, canReplace: canReplace,
+                                note: note ?? (canReplace ? nil : "原输入位置未确认，可复制新结果。")))
     }
 
     private func replaceWithCandidate() {
-        guard retryTask == nil, let last = recent, let text = last.candidate else { return }
-        guard let insertion = last.insertion, insertion.canReplace else { showCandidate(note: "原输入位置已变化，可复制新结果。"); return }
-        voiceOverlay.showNotice("正在替换原句…")
+        guard let last = recent, let text = last.candidate else { return }
+        applyCorrection(text, turn: last.turn)
+    }
+
+    private func applyCorrection(_ text: String, turn: Int) {
+        expireDictation()
+        guard retryTask == nil, !dictationBusy,
+              let last = recent, last.turn == turn, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let insertion = last.insertion, insertion.canReplace else {
+            keepCorrection(text, turn: turn)
+            return
+        }
+        if text == last.original { voiceOverlay.present(.notice("文字未改动")); return }
+        voiceOverlay.present(.notice("正在替换原句…"))
         retryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var receipt: DictationTarget.Insertion?
             let replaced = await SystemEventPoster.pasteText(text, replacing: insertion, onConfirmed: { receipt = $0 }) {
                 !Task.isCancelled && self.recent?.turn == last.turn
             }
+            self.expireDictation()
             guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
             self.retryTask = nil
             if replaced == .confirmed {
+                self.recent?.beforeCorrection = last.original
                 self.recent?.original = text
                 self.recent?.insertion = receipt
-                self.voiceOverlay.showNotice("已替换原句")
+                self.recent?.candidate = nil
+                self.recent?.lastPrompt = nil
+                self.recovery.remove(turn: turn)
+                self.voiceOverlay.present(.notice("已替换原句"))
             } else {
-                self.recent?.insertion = nil
-                self.showCandidate(note: "替换未确认，可复制新结果。")
+                self.keepCorrection(text, turn: turn)
             }
+            self.refreshStatusUI()
         }
     }
 
+    private func keepCorrection(_ text: String, turn: Int) {
+        if let original = recent?.original, original != text { recent?.beforeCorrection = original }
+        recent?.original = text
+        recent?.insertion = nil
+        recent?.candidate = nil
+        recent?.lastPrompt = nil
+        recovery.save(text, turn: turn)
+        voiceOverlay.showRecovery(turn: turn, reason: .unconfirmed, canRetry: canRetryLastDictation)
+        refreshStatusUI()
+    }
+
     @objc private func copyUnconfirmedDictation() {
-        guard !unconfirmedText.isEmpty else { return }
-        if copyDictation(unconfirmedText.joined(separator: "\n")) {
-            unconfirmedText.removeAll()
-            recoverDictationItem.isHidden = true
+        expireDictation()
+        guard !recovery.entries.isEmpty else { return }
+        if copyDictation(recovery.entries.map(\.text).joined(separator: "\n")) {
+            recovery = DictationRecovery()
+            refreshStatusUI()
             voiceOverlay.dismissUnconfirmed()
         }
     }
 
     private func copyDictation(_ text: String) -> Bool {
-        let board = NSPasteboard.general
-        board.prepareForNewContents(with: .currentHostOnly)
-        return board.setString(text, forType: .string)
+        DictationPasteboard.copy(text, to: .general)
     }
 
     private func toggleMouseMode(showHUD: Bool) {
-        isMouseMode.toggle()
-        if !isMouseMode {
+        viewModel.isMouseMode.toggle()
+        if !viewModel.isMouseMode {
             mouseController.stopMoving()
         }
-        mouseModeMenuItem.state = isMouseMode ? .on : .off
+        mouseModeMenuItem.state = viewModel.isMouseMode ? .on : .off
         updateStatusBarIcon()
-        BridgeLogger.shared.log("模式切换: \(isMouseMode ? "鼠标模式（飞鼠）" : "普通按键模式")")
+        BridgeLogger.shared.log("模式切换: \(viewModel.isMouseMode ? "鼠标模式（飞鼠）" : "普通按键模式")")
         if showHUD {
-            modeHUD.show(message: isMouseMode
+            modeHUD.show(message: viewModel.isMouseMode
                 ? "🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键）"
                 : "⌨️ 已切回普通按键模式")
         }
@@ -3369,64 +3715,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusBarIcon() {
         guard let button = statusItem.button else { return }
-        let symbolName = isMouseMode ? "computermouse.fill" : "av.remote"
+        let symbolName = viewModel.isMouseMode ? "computermouse.fill" : "av.remote"
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Chromecast Remote")
             ?? NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: "Chromecast Remote")
         image?.isTemplate = true
         button.image = image
-        button.toolTip = isMouseMode
+        button.toolTip = viewModel.isMouseMode
             ? "Chromecast 遥控器（当前：鼠标模式）"
             : "Chromecast 遥控器（当前：普通按键模式）"
     }
 
-    private func updateKeyMapping(code: String, preset: ActionPreset) {
-        let baseName = KeymapStore.orderedKeys.first(where: { $0.code == code })?.defaultLabel ?? code
-        keymap[code] = preset.makeMapping(label: baseName)
-        KeymapStore.save(keymap)
+    fileprivate func updateKeyMapping(code: String, preset: ActionPreset) {
+        let baseName = KeymapStore.keyLabel(for: code)
+        guard persistMapping(preset.makeMapping(label: baseName), for: code) else { return }
         BridgeLogger.shared.log("已修改按键映射 \(code) (\(baseName)) -> \(preset.title)")
         refreshStatusUI()
     }
 
-    private func updateCustomShortcutMapping(code: String, keyCode: UInt16, modifiers: [String]) {
-        let baseName = KeymapStore.orderedKeys.first(where: { $0.code == code })?.defaultLabel ?? code
-        let shortcutText = KeymapStore.formatShortcut(keyCode: keyCode, modifiers: modifiers)
-        keymap[code] = KeyMapping(
-            label: "\(baseName) (\(shortcutText))",
-            type: "key",
-            keyCode: keyCode,
-            modifiers: modifiers,
-            mediaKey: nil,
-            repeatable: false
-        )
-        KeymapStore.save(keymap)
-        BridgeLogger.shared.log("已录制自定义快捷键 \(code) (\(baseName)) -> \(shortcutText)")
+    fileprivate func updateShortcut(code: String, recorded: RecordedShortcut) {
+        let name = KeymapStore.keyLabel(for: code)
+        var mapping: KeyMapping
+        let log: String
+        switch recorded {
+        case .keyCombo(let key, let modifiers):
+            mapping = KeyMapping(label: name, type: "key", keyCode: key, modifiers: modifiers, mediaKey: nil, repeatable: false)
+            log = "已录制自定义快捷键"
+        case .doubleModifier(let modifier):
+            mapping = KeyMapping(label: name, type: "double_modifier", keyCode: nil, modifiers: [modifier], mediaKey: nil, repeatable: false)
+            log = "已录制双击修饰键"
+        }
+        guard let shortcut = mapping.shortcutTitle else { return }
+        mapping.label = "\(name) (\(shortcut))"
+        guard persistMapping(mapping, for: code) else { return }
+        BridgeLogger.shared.log("\(log) \(code) (\(name)) -> \(shortcut)")
         refreshStatusUI()
     }
 
-    private func updateDoubleModifierMapping(code: String, modifier: String) {
-        let baseName = KeymapStore.orderedKeys.first(where: { $0.code == code })?.defaultLabel ?? code
-        let shortcutText = KeymapStore.formatDoubleModifier(modifier)
-        keymap[code] = KeyMapping(
-            label: "\(baseName) (\(shortcutText))",
-            type: "double_modifier",
-            keyCode: nil,
-            modifiers: [modifier],
-            mediaKey: nil,
-            repeatable: false
-        )
-        KeymapStore.save(keymap)
-        BridgeLogger.shared.log("已录制双击修饰键 \(code) (\(baseName)) -> \(shortcutText)")
+    private func persistenceFailed(_ error: Error) {
+        viewModel.lastSignalSummary = "设置未保存 · " + error.localizedDescription
+        voiceOverlay.present(.failed(viewModel.lastSignalSummary))
         refreshStatusUI()
     }
 
-    private func resetDefaultKeymap() {
-        keymap = KeymapStore.defaultMappings
-        KeymapStore.save(keymap)
+    private func persistMapping(_ mapping: KeyMapping, for code: String) -> Bool {
+        do { try KeymapStore.saveMapping(mapping, for: code) }
+        catch { persistenceFailed(error); return false }
+        viewModel.keymap[code] = mapping
+        return true
+    }
+
+    fileprivate func resetDefaultKeymap() {
+        do { try KeymapStore.save(KeymapStore.defaultMappings) }
+        catch { persistenceFailed(error); return }
+        viewModel.keymap = KeymapStore.defaultMappings
         BridgeLogger.shared.log("已恢复默认按键映射")
         refreshStatusUI()
     }
 
-    private func runMuteTest() {
+    fileprivate func runMuteTest() {
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: true)
         refreshStatusUI()
         guard trusted else {
@@ -3448,6 +3794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshStatusUI() {
+        expireDictation()
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: false)
         if let prev = lastTrustedState, prev != trusted {
             BridgeLogger.shared.log("辅助功能权限变更: \(trusted ? "已授权" : "未授权")")
@@ -3455,42 +3802,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTrustedState = trusted
 
         let streamText = viewModel.connectionText
-        let modeText = isForwardingEnabled ? (isMouseMode ? "飞鼠模式" : "按键模式") : "已暂停"
+        let modeText = viewModel.isForwardingEnabled ? (viewModel.isMouseMode ? "飞鼠模式" : "按键模式") : "已暂停"
         let axText = trusted ? "" : " · 需授权"
         statusMenuItem.title = "\(streamText) · \(modeText)\(axText)"
         accessibilityMenuItem.isHidden = trusted
-        retryDictationItem.isHidden = !canRetryLastDictation || dictationPhase != .idle || dictation.isProcessing || deliveringTurn != nil
+        correctDictationItem.isHidden = correctionPanel?.contentView == nil && (recent == nil || dictationBusy)
+        recoverDictationItem.isHidden = recovery.entries.isEmpty
+        recoverDictationItem.title = recovery.entries.contains(where: \.incomplete) ? "复制待取回的听写（含部分识别结果）" : "复制待取回的听写"
+        retryDictationItem.isHidden = !canRetryLastDictation || dictationBusy
 
-        viewModel.isAccessibilityTrusted = trusted
-        viewModel.isForwardingEnabled = isForwardingEnabled
-        viewModel.isMouseMode = isMouseMode
-        viewModel.keymap = keymap
+        if viewModel.isAccessibilityTrusted != trusted { viewModel.isAccessibilityTrusted = trusted }
     }
 
     @objc private func openSettingsWindow() {
+        voiceMonitor.refreshDevices()
         refreshStatusUI()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindowController.showWindow(nil)
         settingsWindowController.window?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func toggleEnabled() {
-        isForwardingEnabled.toggle()
-        enabledMenuItem.state = isForwardingEnabled ? .on : .off
-        if !isForwardingEnabled {
+    @objc fileprivate func toggleEnabled() {
+        viewModel.isForwardingEnabled.toggle()
+        enabledMenuItem.state = viewModel.isForwardingEnabled ? .on : .off
+        if !viewModel.isForwardingEnabled {
             cancelDictation()
             mouseController.stopMoving()
             keyMonitor.resetPressedState()
         }
-        BridgeLogger.shared.log("按键转发状态变更: \(isForwardingEnabled ? "启用" : "暂停")")
+        BridgeLogger.shared.log("按键转发状态变更: \(viewModel.isForwardingEnabled ? "启用" : "暂停")")
         refreshStatusUI()
     }
 
-    @objc private func toggleMouseModeAction() {
+    @objc fileprivate func toggleMouseModeAction() {
         toggleMouseMode(showHUD: true)
     }
 
-    @objc private func requestAccessibility() {
+    @objc fileprivate func requestAccessibility() {
         _ = SystemEventPoster.isAccessibilityTrusted(prompt: true)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
@@ -3498,7 +3846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusUI()
     }
 
-    @objc private func requestInputMonitoring() {
+    @objc fileprivate func requestInputMonitoring() {
         _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
@@ -3515,31 +3863,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func reloadKeymap() {
-        keymap = KeymapStore.loadOrCreate()
-        BridgeLogger.shared.log("已重新加载 keymap.json")
+        viewModel.keymap = KeymapStore.loadOrCreate()
+        viewModel.lastSignalSummary = KeymapStore.loadWarning ?? "已重新加载按键配置"
+        BridgeLogger.shared.log(viewModel.lastSignalSummary)
         refreshStatusUI()
     }
 
     @objc private func toggleLaunchAtLogin() {
         let agentURL = AppPaths.launchAgentURL
-        if FileManager.default.fileExists(atPath: agentURL.path) {
-            try? FileManager.default.removeItem(at: agentURL)
-            launchAtLoginMenuItem.state = .off
-            BridgeLogger.shared.log("已关闭开机自动启动")
-        } else {
-            let dir = agentURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let plist: [String: Any] = [
-                "Label": "com.marzer.chromecast-remote-bridge",
-                "ProgramArguments": [AppPaths.appExecutablePath],
-                "RunAtLoad": true,
-                "KeepAlive": false
-            ]
-            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-                try? data.write(to: agentURL, options: .atomic)
+        do {
+            if try AppPaths.hasLoginItem(at: agentURL) {
+                try FileManager.default.removeItem(at: agentURL)
+                launchAtLoginMenuItem.state = .off
+                BridgeLogger.shared.log("已关闭开机自动启动")
+            } else {
+                let executable = try AppPaths.loginExecutable()
+                try FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let plist: [String: Any] = ["Label": "com.marzer.chromecast-remote-bridge",
+                                            "ProgramArguments": [executable.path], "RunAtLoad": true, "KeepAlive": false]
+                try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: agentURL, options: .atomic)
                 launchAtLoginMenuItem.state = .on
-                BridgeLogger.shared.log("已开启开机自动启动: \(agentURL.path)")
+                BridgeLogger.shared.log("已开启开机自动启动")
             }
+        } catch {
+            launchAtLoginMenuItem.state = (try? AppPaths.hasLoginItem(at: agentURL)) == true ? .on : .off
+            persistenceFailed(error)
         }
     }
 
@@ -3550,14 +3898,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - Entry Point
 
-signal(SIGINT) { _ in
-    DispatchQueue.main.async { NSApp.terminate(nil) }
-}
-signal(SIGTERM) { _ in
-    DispatchQueue.main.async { NSApp.terminate(nil) }
+let terminationSources = [SIGINT, SIGTERM].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { NSApp.terminate(nil) }
+    source.activate()
+    return source
 }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.run()
+withExtendedLifetime(terminationSources) { app.run() }

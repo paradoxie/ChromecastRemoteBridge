@@ -56,6 +56,16 @@ struct QwenModelDownload {
     func run(report: @escaping Report) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+        // A shared lock sequences space commitments for models stored on the same volume.
+        let fd = Darwin.open(directory.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            report(.waiting("等待前一个模型下载完成"), saved)
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        try Task.checkCancellation()
         var missing: [File] = []
         var reused = 0
         for file in files {
@@ -89,6 +99,11 @@ struct QwenModelDownload {
         for file in missing { try await fetch(file, report: report) }
         try Task.checkCancellation()
         report(.installing, total)
+        // 交换目录后若进程退出，暂存目录里可能留下旧模型的修复标记和其他文件。
+        let names = Set(files.map(\.name))
+        for item in try fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil) where !names.contains(item.lastPathComponent) {
+            try fm.removeItem(at: item)
+        }
         if fm.fileExists(atPath: directory.path) {
             guard renameatx_np(AT_FDCWD, payload.path, AT_FDCWD, directory.path, UInt32(RENAME_SWAP)) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -150,7 +165,7 @@ struct QwenModelDownload {
                     case TransferError.http(_, let retry?) where retry > 0: cooldown[i] = Date().addingTimeInterval(retry)
                     default: break
                     }
-                    if (error as? URLError)?.code == .notConnectedToInternet { offline = true }
+                    if Self.isTransientNetworkError(error) { offline = true }
                 }
             }
             guard corrupt.count < sources.count else { throw lastError }
@@ -167,9 +182,23 @@ struct QwenModelDownload {
         }
     }
 
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        let e = error as NSError
+        if e.domain == NSURLErrorDomain {
+            return [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
+                    NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(e.code)
+        }
+        if e.domain == NSPOSIXErrorDomain {
+            return [ETIMEDOUT, ECONNRESET, ECONNREFUSED, ENETDOWN, ENETUNREACH, EHOSTUNREACH, EPIPE].map(Int.init).contains(e.code)
+        }
+        return false
+    }
+
     static func isDiskError(_ error: Error) -> Bool {
         let e = error as NSError
-        return e.domain == NSPOSIXErrorDomain || e.domain == NSCocoaErrorDomain
+        if e.domain == NSCocoaErrorDomain { return (0..<1024).contains(e.code) }
+        guard e.domain == NSPOSIXErrorDomain else { return false }
+        return [ENOSPC, EDQUOT, EACCES, EPERM, EROFS, EIO, ENOENT, ENOTDIR, EISDIR, EMFILE, ENFILE, EFBIG, EBADF].map(Int.init).contains(e.code)
     }
 }
 

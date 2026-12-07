@@ -12,6 +12,26 @@ final class VoiceAudioTests: XCTestCase {
     private let control = CBUUID(string: "AB5E0004-5A21-4F05-BC7D-AF01F617B664")
     private let audio = CBUUID(string: "AB5E0003-5A21-4F05-BC7D-AF01F617B664")
 
+    func testVoiceReadinessRequiresAProtocolResponseAndRecordingRequiresSamples() {
+        let monitor = VoiceButtonMonitor()
+        var status: [Bool] = [], started = 0
+        monitor.onConnectionChanged = { status.append($0) }
+        monitor.onFirstAudio = { started += 1 }
+        monitor.onAudioSamples = { _ in }
+        for malformed in [[0x0B, 1], [4, 0, 99]] as [[UInt8]] { monitor.receive(Data(malformed), from: control) }
+        XCTAssertTrue(status.isEmpty)
+        XCTAssertEqual(started, 0)
+        monitor.receive(Data([0x0B, 1, 0, 0, 0, 0, 0, 0, 0]), from: control)
+        monitor.receive(Data([4, 0, 2, 0]), from: control)
+        XCTAssertEqual(status, [true])
+        XCTAssertEqual(started, 0)
+        monitor.receive(payload, from: audio)
+        monitor.receive(payload, from: audio)
+        XCTAssertEqual(started, 1)
+        monitor.stop()
+        XCTAssertEqual(status, [true, false])
+    }
+
     func testHighNibbleFirstAcrossNotifications() {
         let decoder = IMAADPCMDecoder()
         let samples = decoder.decode(payload.prefix(1)) + decoder.decode(payload.dropFirst())
@@ -66,6 +86,22 @@ final class VoiceAudioTests: XCTestCase {
         XCTAssertTrue(decoder.finishAudio().isEmpty)
     }
 
+    func testLegacyAudioIsIndependentOfNotificationBoundaries() {
+        let data = Data([0, 1, 0, 0xFB, 0x2E, 37]) + payload + Data([0, 2, 0, 0, 0, 0]) + payload
+        func decode(_ lengths: [Int]) -> [Float] {
+            let decoder = IMAADPCMDecoder()
+            decoder.reset(codec: .wideband, legacyFrameLength: 9)
+            var start = 0
+            return lengths.flatMap { length in
+                defer { start += length }
+                return decoder.decode(data.subdata(in: start..<start + length))
+            }
+        }
+        let reference = decode([9, 9])
+        XCTAssertEqual(reference.count, 12)
+        for cut in 0...9 { XCTAssertEqual(decode([cut, 9, 9 - cut]), reference) }
+    }
+
     func testLegacyFrameHeadersAreNotDecodedAsAudio() {
         let decoder = IMAADPCMDecoder()
         decoder.reset(codec: .wideband, legacyFrameLength: 9)
@@ -111,6 +147,34 @@ final class VoiceAudioTests: XCTestCase {
         monitor.receive(Data([0, 0]), from: control)
         XCTAssertEqual(completed, 1)
         XCTAssertEqual(samples.map { $0 * 32768 }, fromZero)
+    }
+
+    func testConnectionLossDuringRecordingAndDrainRecoversAudioWithoutCommittingOrExpanding() {
+        for draining in [false, true] {
+            let monitor = VoiceButtonMonitor()
+            let pipeline = DictationPipeline { _, _, _, done in done(.text("已收到的前半句。")) }
+            var results: [SpeechOutput] = []
+            pipeline.begin(keepingAudio: true, onRawFinal: { _ in XCTFail() }) { output, audio in
+                results.append(output)
+                XCTAssertTrue(audio.isEmpty)
+            }
+            monitor.onAudioSamples = pipeline.append
+            monitor.onStreamEnded = { reason in
+                guard let reason else { return XCTFail() }
+                pipeline.markInterrupted(reason)
+                if !draining { pipeline.finish() }
+            }
+            monitor.receive(Data([4, 3, 2, 17]), from: control)
+            monitor.receive(payload, from: audio)
+            if draining { monitor.stopMicrophone(completion: pipeline.finish) }
+            monitor.stop()
+            monitor.stop()
+            XCTAssertEqual(results, [.failed("遥控器连接中断", recovered: "已收到的前半句")])
+            pipeline.begin { results.append($0) }
+            pipeline.append([0.2])
+            pipeline.finish()
+            XCTAssertEqual(results.last, .text("已收到的前半句"))
+        }
     }
 
     func testLegacySyncDropsAnIncompleteFrame() {

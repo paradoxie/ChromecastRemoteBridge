@@ -1,14 +1,70 @@
 import Foundation
 import NaturalLanguage
 
+enum SpeechFailureHint {
+    case none, offerLocalModel, setupRequired
+}
+
 enum SpeechOutput: Equatable {
     case text(String)
-    case failed(String)
+    case failed(String, recovered: String? = nil, containsPreview: Bool = false, hint: SpeechFailureHint = .none)
 }
 
 struct DictationSegment {
     let samples: [Float]
     let original: String
+}
+
+enum DictationTextStyle: String, CaseIterable {
+    case chat, original, document
+    static let key = "dictationTextStyle"
+    var title: String {
+        switch self {
+        case .chat: "日常聊天"
+        case .original: "识别原文"
+        case .document: "整理成文"
+        }
+    }
+
+    fileprivate static func paragraphs(_ text: String) -> String {
+        let transitions = ["首先", "其次", "另外", "最后", "另一方面", "第一点", "第二点", "第三点", "总的来说"]
+        let tokenizer = NLTokenizer(unit: .sentence)
+        var quoteDepth = 0, inStraightQuote = false
+        return text.components(separatedBy: "\n").map { line in
+            tokenizer.string = line
+            var result = "", cursor = line.startIndex, length = 0, sentences = 0
+            tokenizer.enumerateTokens(in: line.startIndex..<line.endIndex) { range, _ in
+                result += line[cursor..<range.lowerBound]
+                var sentence = line[range]
+                let insideQuote = quoteDepth > 0 || inStraightQuote
+                if !insideQuote, sentence.hasPrefix("呃，") || sentence.hasPrefix("呃,") {
+                    let rest = sentence.dropFirst(2).drop(while: \.isWhitespace)
+                    if rest.first?.isLetter == true { sentence = rest }
+                }
+                let lead = sentence.prefix(6).prefix(while: { !"，,：:".contains($0) })
+                if !insideQuote, sentences > 0, transitions.contains(String(lead)) || length >= 180 || (length >= 90 && sentences >= 2) {
+                    while result.last == " " || result.last == "\t" { result.removeLast() }
+                    result += "\n\n"
+                    length = 0
+                    sentences = 0
+                }
+                result += sentence
+                for mark in sentence {
+                    switch mark {
+                    case "“", "「", "『": quoteDepth += 1
+                    case "”", "」", "』": quoteDepth = max(0, quoteDepth - 1)
+                    case "\"": inStraightQuote.toggle()
+                    default: break
+                    }
+                }
+                length += sentence.count
+                sentences += 1
+                cursor = range.upperBound
+                return true
+            }
+            return result + line[cursor...]
+        }.joined(separator: "\n")
+    }
 }
 
 enum DictationPunctuation {
@@ -23,6 +79,13 @@ enum DictationPunctuation {
     static func follows(turn: Int, previous: Int, pause: TimeInterval?) -> Bool {
         guard let pause else { return false }
         return turn == previous + 1 && (0...20).contains(pause)
+    }
+
+    static func separator(after previous: String, before next: String) -> String {
+        if needsComma(after: previous, before: next) { return "，" }
+        if let last = previous.last, let first = next.first, last.isASCII, first.isASCII,
+           last.isLetter, first.isLetter { return " " }
+        return ""
     }
 
     static func needsComma(after previous: String, before next: String) -> Bool {
@@ -140,33 +203,93 @@ final class DictationPipeline {
     typealias Decode = ([Float], [String], Progress?, @escaping (SpeechOutput) -> Void) -> Void
     private final class Turn {
         let terms: [String]
+        let style: DictationTextStyle
+        var onRawFinal: ((String) -> Void)?
         let onResult: (SpeechOutput, [DictationSegment]) -> Void
         var recorded: [DictationSegment]?
         var recordedFrames = 0
-        init(keepingAudio: Bool, terms: [String], onResult: @escaping (SpeechOutput, [DictationSegment]) -> Void) {
+        var stoppedForCapacity = false
+        init(keepingAudio: Bool, terms: [String], style: DictationTextStyle, onResult: @escaping (SpeechOutput, [DictationSegment]) -> Void) {
             self.terms = terms
+            self.style = style
             self.onResult = onResult
             recorded = keepingAudio ? [] : nil
         }
         var samples: [Float] = []
         var confirmed = ""
         var error: String?
+        var failureHint: SpeechFailureHint = .none
+        var gap = false
+        var containsPreview = false
+        var recoveredPastBoundary = 0
         var part = 0
         var nextPreview = 9_600
-        var previewCount = 0
-        var previewText: String?
+        var preview: (range: Range<Int>, text: String)?
+        var previewPrefix = (end: 0, text: "")
+        var previewAttemptEnd = 0
+        var scanned = 0
+        var hardLimit = 24 * 16_000
+        var recentPeak: Float = 0
+        var quietFrames = 0
+        var quietEnergy: Float = 0
+        var lastSpeechEnd = 0
+        var lastNonzeroEnd = 0
+        // 只折叠完全为零的填充，留下 400 毫秒尾部；哪怕一个非零采样也会使旧定稿失效。
+        var recognitionEnd: Int { lastNonzeroEnd == 0 ? 0 : min(samples.count, lastNonzeroEnd + 6_400) }
         var cancelled = false
         var closing = false
+
+        func nextBoundary() -> Int? {
+            let frame = 320
+            while scanned + frame <= min(samples.count, hardLimit) {
+                let end = scanned + frame
+                let energy = samples[scanned..<end].reduce(Float.zero) { $0 + $1 * $1 }
+                var quiet = min(recentPeak * 0.01, Float(frame) * 0.012 * 0.012)
+                if quietFrames >= 12 { quiet = min(quiet, max(quietEnergy * 6, Float(frame) / (32_768 * 32_768))) }
+                scanned = end
+                if energy > quiet {
+                    recentPeak = max(energy, recentPeak * 0.99)
+                    lastSpeechEnd = end
+                    quietFrames = 0
+                } else {
+                    quietEnergy = quietFrames == 0 ? energy : 0.9 * quietEnergy + 0.1 * energy
+                    quietFrames += 1
+                    // 长句在明显停顿中间定稿，切点两侧都保留尾音和下一句的起音。
+                    let minimumSeconds = part == 0 ? 14 : 9
+                    let pauseFrames = 40
+                    if !closing, quietFrames == pauseFrames, lastSpeechEnd >= minimumSeconds * 16_000 {
+                        let cut = lastSpeechEnd + (pauseFrames / 2) * frame
+                        // 保留原来的 24 秒切点，提前定稿不能让长录音在松键时剩下更多待识别音频。
+                        if cut <= hardLimit - 6 * 16_000 {
+                            hardLimit -= cut
+                            return cut
+                        }
+                    }
+                }
+            }
+            guard samples.count >= hardLimit else { return nil }
+            let cut = DictationPipeline.quietBoundary(samples, limit: hardLimit)
+            hardLimit = 24 * 16_000
+            return cut
+        }
     }
     private struct Part {
         let turn: Turn
         let samples: [Float]
+        let recognitionEnd: Int
+        let visiblePreview: String?
+        var previewOverhang = 0
         let last: Bool
     }
     private let decode: Decode
     private var active: Turn?
-    private var runningPreview: (turn: Turn, frames: Int, progress: Progress)?
+    private var runningPreview: (turn: Turn, range: Range<Int>, progress: Progress)?
     private var pending: [Part] = []
+    static let maximumQueuedFrames = 90 * 16_000
+    private(set) var queuedFrames = 0
+    var canBegin: Bool { queuedFrames < Self.maximumQueuedFrames - 24 * 16_000 }
+    var onCapacityReached: (() -> Void)?
+    var onSetupRequired: ((String) -> Void)?
     private var busy = false
     var isProcessing: Bool { active != nil || busy || !pending.isEmpty }
     private var generation = 0
@@ -181,10 +304,12 @@ final class DictationPipeline {
         begin(keepingAudio: false) { output, _ in result?(output) }
     }
 
-    func begin(keepingAudio: Bool, terms: [String] = [], completion: @escaping (SpeechOutput, [DictationSegment]) -> Void) {
+    func begin(keepingAudio: Bool, terms: [String] = [], style: DictationTextStyle = .chat,
+               onRawFinal: ((String) -> Void)? = nil, completion: @escaping (SpeechOutput, [DictationSegment]) -> Void) {
         precondition(active == nil)
         stablePrefix = ""
-        active = Turn(keepingAudio: keepingAudio, terms: terms, onResult: completion)
+        active = Turn(keepingAudio: keepingAudio, terms: terms, style: style, onResult: completion)
+        active?.onRawFinal = onRawFinal
     }
 
     func abandonUnopenedTurn() {
@@ -193,18 +318,33 @@ final class DictationPipeline {
     }
 
     func append(_ samples: [Float]) {
-        guard let turn = active, !samples.isEmpty else { return }
+        guard let turn = active, !samples.isEmpty, !turn.stoppedForCapacity, turn.failureHint != .setupRequired else { return }
+        let room = max(0, Self.maximumQueuedFrames - queuedFrames - turn.samples.count)
+        if samples.count > room {
+            if room > 0 { append(Array(samples.prefix(room))) }
+            turn.stoppedForCapacity = true
+            turn.error = "待识别录音已满，请取回已收下的内容后再继续"
+            onCapacityReached?()
+            return
+        }
+        if let last = samples.lastIndex(where: { $0 != 0 }) { turn.lastNonzeroEnd = turn.samples.count + last + 1 }
         turn.samples.append(contentsOf: samples)
         // 在最近的低能量音频处切段，保留切点两侧的全部采样。
-        while turn.samples.count >= 24 * 16_000 {
+        while let cut = turn.nextBoundary() {
             if runningPreview?.turn === turn { runningPreview?.progress.cancel() }
-            let cut = Self.quietBoundary(turn.samples)
-            pending.append(Part(turn: turn, samples: Array(turn.samples[..<cut]), last: false))
+            pending.append(Part(turn: turn, samples: Array(turn.samples[..<cut]), recognitionEnd: min(cut, turn.recognitionEnd), visiblePreview: turn.preview?.text, previewOverhang: max(0, (turn.preview?.range.upperBound ?? 0) - cut), last: false))
+            queuedFrames += cut
             turn.samples.removeFirst(cut)
+            turn.lastNonzeroEnd = max(0, turn.lastNonzeroEnd - cut)
             turn.part += 1
             turn.nextPreview = turn.closing ? Int.max : 9_600
-            turn.previewText = nil
-            turn.previewCount = 0
+            turn.preview = nil
+            turn.previewPrefix = (0, "")
+            turn.previewAttemptEnd = 0
+            turn.scanned = 0
+            turn.quietFrames = 0
+            turn.quietEnergy = 0
+            turn.lastSpeechEnd = 0
         }
         pump()
     }
@@ -213,7 +353,8 @@ final class DictationPipeline {
         guard let turn = active else { return }
         cancelStalePreview(for: turn)
         active = nil
-        pending.append(Part(turn: turn, samples: turn.samples, last: true))
+        pending.append(Part(turn: turn, samples: turn.samples, recognitionEnd: turn.recognitionEnd, visiblePreview: turn.preview?.text, last: true))
+        queuedFrames += turn.samples.count
         turn.samples = []
         pump()
     }
@@ -226,35 +367,70 @@ final class DictationPipeline {
         pump()
     }
 
+    func markInterrupted(_ reason: String) {
+        active?.error = reason
+        active?.recorded = nil
+    }
+
     func cancel() {
         generation += 1
         runningPreview?.progress.cancel()
         active = nil
         pending.removeAll()
+        queuedFrames = 0
+        clearIdlePreview()
+    }
+
+    func clearIdlePreview() {
+        if active == nil { stablePrefix = "" }
     }
 
     func cancelCurrent() {
         guard let turn = active else { return }
         turn.cancelled = true
         if runningPreview?.turn === turn { runningPreview?.progress.cancel() }
+        queuedFrames -= pending.filter { $0.turn === turn }.reduce(0) { $0 + $1.samples.count }
         pending.removeAll { $0.turn === turn }
         active = nil
+        clearIdlePreview()
     }
 
     private func cancelStalePreview(for turn: Turn) {
-        if let preview = runningPreview, preview.turn === turn, preview.frames != turn.samples.count {
+        if let preview = runningPreview, preview.turn === turn, preview.range != 0..<turn.recognitionEnd {
             preview.progress.cancel()
         }
     }
 
-    private static func quietBoundary(_ samples: [Float]) -> Int {
+    private static func quietBoundary(_ samples: [Float], limit: Int) -> Int {
         let window = 2_560
         var best = 0, lowest = Float.infinity
-        for i in stride(from: 20 * 16_000, through: 24 * 16_000 - window, by: 320) {
+        for i in stride(from: limit - 4 * 16_000, through: limit - window, by: 320) {
             let energy = samples[i ..< i + window].reduce(Float.zero) { $0 + $1 * $1 }
             if energy <= lowest { lowest = energy; best = i + window / 2 }
         }
         return best
+    }
+
+    private static func previewPause(in samples: [Float], after start: Int, lastPreviewEnd: Int) -> Int? {
+        let rate = 16_000, frame = 320
+        guard samples.count - start >= 4 * rate else { return nil }
+        let scan = samples.count - 2 * rate
+        let energies = stride(from: scan, through: samples.count - frame, by: frame).map { i in
+            samples[i ..< i + frame].reduce(Float.zero) { $0 + $1 * $1 }
+        }
+        // 只有连续 160 毫秒都比附近语音安静，才在这里切开预览，避免截断轻声的字。
+        guard let peak = energies.max(), peak > 0 else { return nil }
+        let quiet = min(peak * 0.01, Float(frame) * 0.02 * 0.02)
+        let earliest = max(start + 3 * rate, lastPreviewEnd + 1, samples.count - rate)
+        var run = 0
+        for i in energies.indices.reversed() {
+            run = energies[i] <= quiet ? run + 1 : 0
+            if run == 8 {
+                let middle = scan + (i + 4) * frame
+                return middle >= earliest ? middle : nil
+            }
+        }
+        return nil
     }
 
     private static func join(_ prefix: String, _ suffix: String) -> String {
@@ -264,26 +440,36 @@ final class DictationPipeline {
         return prefix + (space ? " " : "") + next
     }
 
+    // 汉字可以紧贴缩写。保留拉丁词、数字和标识符的边界，只取独立大写字母之间的空格。
+    private static let spelledLetterSpaces = try! NSRegularExpression(
+        pattern: #"(?<![\p{Latin}\p{M}\p{N}_])(?<!\p{Latin}['’])([A-ZＡ-Ｚ])\p{Zs}(?=[A-ZＡ-Ｚ](?![\p{Latin}\p{M}\p{N}_]))"#
+    )
+
     // 后续语音可能让末尾的句号变成句间断句，因此只处理展示和写入的整句。
-    private static func omittingFinalFullStop(_ text: String) -> String {
+    private static func formattedTranscript(_ raw: String, style: DictationTextStyle) -> String {
+        if style == .original { return raw }
+        let text = spelledLetterSpaces.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "$1")
+        if style == .document { return DictationTextStyle.paragraphs(text) }
         guard text.last == "。" else { return text }
         let body = text.dropLast()
         guard let end = body.lastIndex(where: { !$0.isWhitespace }), body[end] != "。" else { return text }
         return String(body[...end])
     }
 
-    @MainActor static func retry(_ segments: [DictationSegment], vocabulary: DictationVocabulary,
+    @MainActor static func retry(_ segments: [DictationSegment], vocabulary: DictationVocabulary, style: DictationTextStyle = .chat,
                                  decode: ([Float], String) async -> SpeechOutput) async -> SpeechOutput {
         guard let prompt = vocabulary.prompt, !segments.isEmpty else { return .failed("请先设置听写常用词") }
         var result = ""
         for segment in segments {
             if Task.isCancelled { return .failed("已取消重识别") }
-            switch await decode(segment.samples, prompt) {
-            case .failed(let message): return .failed(message)
+            let decoded = await decode(segment.samples, prompt)
+            if Task.isCancelled { return .failed("已取消重识别") }
+            switch decoded {
+            case .failed(let message, _, _, let hint): return .failed(message, hint: hint)
             case .text(let text): result = join(result, vocabulary.candidate(text, original: segment.original))
             }
         }
-        return .text(omittingFinalFullStop(result))
+        return .text(formattedTranscript(result, style: style))
     }
 
     private func pump() {
@@ -291,55 +477,110 @@ final class DictationPipeline {
         let epoch = generation
         if !pending.isEmpty {
             let part = pending.removeFirst()
+            queuedFrames -= part.samples.count
+            let turn = part.turn
+            let skip = min(turn.recoveredPastBoundary, part.samples.count)
+            turn.recoveredPastBoundary -= skip
             busy = true
             let finishPart: (SpeechOutput) -> Void = { [weak self] output in
                 guard let self else { return }
                 self.busy = false
-                if self.generation == epoch, !part.turn.cancelled {
+                if self.generation == epoch, !turn.cancelled {
                     switch output {
                     case .text(let text):
-                        part.turn.confirmed = Self.join(part.turn.confirmed, text)
-                        if part.turn.recorded != nil {
-                            part.turn.recordedFrames += part.samples.count
-                            // 为第二遍识别最多保留五分钟音频，超长听写仍完整提交第一遍结果。
-                            if part.turn.recordedFrames > 5 * 60 * 16_000 { part.turn.recorded = nil }
-                            else if !text.isEmpty { part.turn.recorded?.append(DictationSegment(samples: part.samples, original: text)) }
+                        if turn.gap, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if !turn.confirmed.isEmpty { turn.confirmed += "\n" }
+                            turn.gap = false
                         }
-                    case .failed(let error): part.turn.error = error
+                        turn.confirmed = Self.join(turn.confirmed, text)
+                        if turn.recorded != nil {
+                            turn.recordedFrames += part.samples.count
+                            // 为第二遍识别最多保留五分钟音频，超长听写仍完整提交第一遍结果。
+                            if turn.recordedFrames > 5 * 60 * 16_000 { turn.recorded = nil }
+                            else if !text.isEmpty { turn.recorded?.append(DictationSegment(samples: part.samples, original: text)) }
+                        }
+                    case .failed(let error, let recovered, let containsPreview, let hint):
+                        let visible = part.last ? (turn.preview?.text ?? part.visiblePreview) : part.visiblePreview
+                        if let partial = recovered ?? (skip == 0 ? visible : nil), !partial.isEmpty {
+                            if recovered == nil { turn.recoveredPastBoundary = part.previewOverhang }
+                            turn.containsPreview = turn.containsPreview || containsPreview || recovered == nil
+                            if turn.gap, !turn.confirmed.isEmpty { turn.confirmed += "\n" }
+                            turn.confirmed = Self.join(turn.confirmed, partial)
+                        }
+                        if turn.failureHint == .none || hint == .setupRequired {
+                            turn.error = error
+                            turn.failureHint = hint
+                        }
+                        turn.gap = true
+                        turn.recorded = nil
+                        if hint == .setupRequired, self.active === turn, !turn.closing {
+                            self.onSetupRequired?(error)
+                        }
                     }
                     if part.last {
-                        if let error = part.turn.error { part.turn.onResult(.failed(error), []) }
-                        else { part.turn.onResult(.text(Self.omittingFinalFullStop(part.turn.confirmed)), part.turn.recorded ?? []) }
-                    } else if self.active === part.turn {
-                        self.stablePrefix = Self.omittingFinalFullStop(part.turn.confirmed)
+                        let text = Self.formattedTranscript(turn.confirmed, style: turn.style)
+                        if let error = turn.error {
+                            turn.onResult(.failed(error, recovered: text.isEmpty ? nil : text, containsPreview: turn.containsPreview, hint: turn.failureHint), [])
+                        } else {
+                            turn.onRawFinal?(turn.confirmed)
+                            turn.onResult(.text(text), turn.recorded ?? [])
+                        }
+                    } else if self.active === turn {
+                        self.stablePrefix = Self.formattedTranscript(turn.confirmed, style: turn.style)
                         self.onPreview?(self.stablePrefix)
                     }
                 }
                 self.pump()
             }
             // 预览也使用整段离线识别。只有最后一帧完全相同时才复用结果。
-            if part.last, part.turn.previewCount == part.samples.count, let text = part.turn.previewText {
-                finishPart(.text(text))
-            } else { recognize(part.samples, terms: part.turn.terms, completion: finishPart) }
-        } else if let turn = active, turn.samples.count >= turn.nextPreview {
+            // 跨停顿拼接的预览只用于显示，写入时需要从第一帧核对。
+            if turn.failureHint == .setupRequired, let message = turn.error {
+                finishPart(.failed(message, hint: .setupRequired))
+            } else if skip == 0, part.last, let preview = turn.preview, preview.range == 0..<part.recognitionEnd {
+                finishPart(.text(preview.text))
+            } else {
+                let audio = skip == 0 && part.recognitionEnd == part.samples.count ? part.samples
+                    : Array(part.samples[min(skip, part.recognitionEnd)..<part.recognitionEnd])
+                recognize(audio, terms: turn.terms, completion: finishPart)
+            }
+        } else if let turn = active, turn.failureHint != .setupRequired, turn.samples.count >= turn.nextPreview {
             let part = turn.part
             let count = turn.samples.count
-            if turn.closing, count == 0 || (turn.previewCount == count && turn.previewText != nil) { return }
+            let end = turn.recognitionEnd
+            let full = turn.closing || end < count
+            guard end > 0, !full || turn.preview?.range != 0..<end else { return }
+            if !full, turn.quietFrames >= 12, turn.lastSpeechEnd <= turn.previewAttemptEnd { return }
+            if !turn.closing, end < count, turn.previewAttemptEnd == end { return }
+            let prefix = full ? (end: 0, text: "") : turn.previewPrefix
+            let pause = full ? nil : Self.previewPause(in: turn.samples, after: prefix.end,
+                                                               lastPreviewEnd: turn.preview?.range.upperBound ?? 0)
+            let range = prefix.end ..< (pause ?? end)
+            turn.previewAttemptEnd = range.upperBound
             // 长句降低重算频率，让已松键的录音优先完成。
-            turn.nextPreview = turn.closing ? Int.max : count + min(48_000, max(17_600, count / 2))
+            let interval = min(48_000, max(17_600, count / 2))
+            turn.nextPreview = turn.closing ? Int.max : (pause.map { $0 + 17_600 } ?? (count + interval))
             busy = true
             let progress = Progress(parent: nil, userInfo: nil)
-            runningPreview = (turn, count, progress)
-            recognize(turn.samples, terms: turn.terms, preview: progress) { [weak self, weak turn] output in
+            runningPreview = (turn, range, progress)
+            let audio = range == turn.samples.indices ? turn.samples : Array(turn.samples[range])
+            recognize(audio, terms: turn.terms, preview: progress) { [weak self, weak turn] output in
                 guard let self else { return }
                 self.busy = false
                 self.runningPreview = nil
+                if let turn, !progress.isCancelled, self.generation == epoch, !turn.cancelled, turn.part == part,
+                   case .failed(let message, let partial, _, .setupRequired) = output {
+                    turn.error = message
+                    turn.failureHint = .setupRequired
+                    if let partial, !partial.isEmpty { turn.preview = (range, Self.join(prefix.text, partial)) }
+                    if self.active === turn, !turn.closing { self.onSetupRequired?(message) }
+                }
                 if let turn, !progress.isCancelled, self.generation == epoch, !turn.cancelled, turn.part == part, case .text(let text) = output {
-                    let previous = Self.omittingFinalFullStop(Self.join(turn.confirmed, turn.previewText ?? ""))
-                    turn.previewCount = count
-                    turn.previewText = text
+                    let previous = Self.formattedTranscript(Self.join(turn.confirmed, turn.preview?.text ?? ""), style: turn.style)
+                    let previewText = Self.join(prefix.text, text)
+                    turn.preview = (range, previewText)
+                    if let pause, !text.isEmpty { turn.previewPrefix = (pause, previewText) }
                     if self.active === turn, !turn.closing {
-                        let current = Self.omittingFinalFullStop(Self.join(turn.confirmed, text))
+                        let current = Self.formattedTranscript(Self.join(turn.confirmed, previewText), style: turn.style)
                         self.stablePrefix = String(zip(previous, current).prefix(while: { $0 == $1 }).map(\.0))
                         self.onPreview?(current)
                     }

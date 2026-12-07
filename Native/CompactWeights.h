@@ -45,7 +45,7 @@ uint16_t *bridge_unpack_weight(safetensors_file_t *sf, const safetensor_t *weigh
         if (strcmp(t->name + prefix, ".biases") == 0) biases = safetensors_data(sf, t);
     }
     if (!scales || !biases) return NULL;
-    uint16_t *out = malloc(weight->data_size * 4);
+    uint16_t *out = bridge_map_buffer(weight->data_size * 4);
     if (!out) return NULL;
     const uint8_t *src = safetensors_data(sf, weight);
     for (size_t g = 0; g < weight->data_size / 32; g++) {
@@ -69,7 +69,7 @@ uint16_t *bridge_unpack_weight(safetensors_file_t *sf, const safetensor_t *weigh
 void bridge_release_fused_source(safetensors_file_t *sf, uint16_t *source) {
     for (int i = 0; i < sf->num_tensors; i++) {
         if (sf->expanded[i] == source) {
-            free(source);
+            bridge_unmap_buffer(source, sf->tensors[i].data_size * 4);
             sf->expanded[i] = NULL;
             return;
         }
