@@ -883,18 +883,18 @@ final class RemoteVoiceOverlayController {
 
     private func presentPanel() {
         let panel = self.panel ?? makePanel()
-        let inset: CGFloat = 7
+        let inset: CGFloat = 14
         let (width, height): (CGFloat, CGFloat) = {
             switch model.state {
-            case .preparing, .recording, .finalizing, .writing: return model.showsPreview ? (328, 126) : (133, 48)
-            case .recoverable: return (model.canRetry ? 280 : 224, 48)
-            case .completed: return (model.canRetry ? 220 : 178, 48)
-            case .retrying: return (243, 48)
-            case .notice(let text): return (min(520, max(243, CGFloat(text.count) * 14 + 44)), 48)
-            case .failed: return (243, 66)
-            case .modelOffer: return (326, 156)
-            case .review: return (420, 220)
-            default: return (178, 48)
+            case .preparing, .recording, .finalizing, .writing: return model.showsPreview ? (328, 132) : (152, 52)
+            case .recoverable: return (model.canRetry ? 290 : 232, 50)
+            case .completed: return (model.canRetry ? 228 : 186, 50)
+            case .retrying: return (252, 50)
+            case .notice(let text): return (min(520, max(250, CGFloat(text.count) * 14 + 52)), 50)
+            case .failed: return (252, 68)
+            case .modelOffer: return (326, 158)
+            case .review: return (420, 224)
+            default: return (186, 50)
             }
         }()
         let size = NSSize(width: width + inset * 2, height: height + inset * 2)
@@ -925,7 +925,7 @@ final class RemoteVoiceOverlayController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.animationBehavior = .none
-        panel.contentView = NSHostingView(rootView: AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore).padding(7)))
+        panel.contentView = NSHostingView(rootView: AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore).padding(14)))
         self.panel = panel
         return panel
     }
@@ -942,7 +942,18 @@ private struct RemoteVoiceOverlayView: View {
     @State private var isCapsuleHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var isAnimating: Bool { model.state == .recording || model.state == .finalizing }
+    private var isAnimating: Bool {
+        switch model.state {
+        case .preparing, .recording, .finalizing, .writing: return true
+        default: return false
+        }
+    }
+
+    private var currentVoiceEnergy: CGFloat {
+        guard model.state == .recording, !model.levels.isEmpty else { return 0 }
+        let avg = model.levels.reduce(0, +) / Float(model.levels.count)
+        return CGFloat(min(1, max(0, avg * 1.6)))
+    }
 
     var body: some View {
         Group {
@@ -950,14 +961,14 @@ private struct RemoteVoiceOverlayView: View {
             case .hidden:
                 EmptyView()
             case .completed:
-                RemoteVoiceSurface(tone: .accent) {
+                RemoteVoiceSurface(tone: .accent, glassStyle: .regular) {
                     HStack(spacing: 9) {
                         Label(model.canRetry ? "已输入" : "已输入 · 遥控器语音", systemImage: "checkmark")
                         if model.canRetry { retryButton }
                     }.font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
                 }
             case .modelOffer(let message, let choice, let turn, let containsPreview):
-                RemoteVoiceSurface(form: .preview) {
+                RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
                     DictationModelOfferView(message: message, model: choice, store: modelStore(choice),
                                             containsPreview: containsPreview,
                                             download: { model.onModelDownload?(choice) },
@@ -965,12 +976,12 @@ private struct RemoteVoiceOverlayView: View {
                                             dismiss: { model.onKeep?() })
                 }
             case .failed(let message):
-                RemoteVoiceSurface {
+                RemoteVoiceSurface(glassStyle: .regular) {
                     Text(message).font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 200)
                 }
             case .recoverable(let turn, let reason):
-                RemoteVoiceSurface {
+                RemoteVoiceSurface(glassStyle: .regular) {
                     HStack(spacing: 8) {
                         Text(reason.rawValue)
                         if reason == .chooseCaret {
@@ -983,19 +994,21 @@ private struct RemoteVoiceOverlayView: View {
                     }.font(.system(size: 12, weight: .semibold)).buttonStyle(.plain)
                 }
             case .retrying:
-                RemoteVoiceSurface {
+                RemoteVoiceSurface(glassStyle: .regular) {
                     HStack(spacing: 9) {
                         Text("正在用常用词重识别")
                         Button("取消") { model.onKeep?() }.buttonStyle(.plain)
                     }.font(.system(size: 12, weight: .medium))
                 }
             case .notice(let message):
-                RemoteVoiceSurface { Text(message).font(.system(size: 12, weight: .medium)).lineLimit(1) }
+                RemoteVoiceSurface(glassStyle: .regular) {
+                    Text(message).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                }
             case .review(let original, let candidate, let canReplace, let note):
                 DictationReviewView(original: original, candidate: candidate, canReplace: canReplace, note: note,
                                     keep: { model.onKeep?() }, copy: { model.onCopyCandidate?() }, replace: { model.onReplace?() })
             default:
-                VStack(spacing: 4) {
+                VStack(spacing: 6) {
                     if model.showsPreview { transcriptPreview }
                     unifiedCapsule
                 }
@@ -1013,7 +1026,7 @@ private struct RemoteVoiceOverlayView: View {
         let stableCount = max(0, model.stablePrefix.count - (model.transcript.count - tail.count))
         let stable = Text(String(tail.prefix(stableCount))).foregroundColor(.primary)
         let tentative = Text(String(tail.dropFirst(stableCount))).foregroundColor(.secondary)
-        return RemoteVoiceSurface(form: .preview) {
+        return RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
             Text("\(stable)\(tentative)")
                 .font(.system(size: 13, weight: .medium))
                 .multilineTextAlignment(.leading).lineLimit(3).truncationMode(.head)
@@ -1023,67 +1036,244 @@ private struct RemoteVoiceOverlayView: View {
     }
 
     private var unifiedCapsule: some View {
-        RemoteVoiceSurface {
+        let hoveringControls = model.state == .recording && isCapsuleHovered
+        return RemoteVoiceSurface(
+            glassStyle: hoveringControls ? .regular : .clear,
+            shimmerActive: isAnimating && !hoveringControls,
+            energy: currentVoiceEnergy
+        ) {
             Group {
-                if model.state == .recording && isCapsuleHovered {
+                if hoveringControls {
                     HStack(spacing: 10) {
                         Text("正在听")
                         Button("取消") { model.onCancel?() }
                         Button("完成") { model.onFinishAndPaste?() }.foregroundStyle(Color.accentColor)
-                    }.font(.system(size: 12, weight: .semibold)).buttonStyle(.plain).focusEffectDisabled()
-                } else if let label = model.state.progressLabel {
-                    HStack(spacing: 7) {
-                        ProgressView().controlSize(.mini).accessibilityHidden(true)
-                        Text(label).font(.system(size: 12, weight: .medium))
                     }
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
                 } else {
                     recordingIndicators
                 }
-            }.frame(width: 105, height: 27)
+            }
+            .frame(width: 126, height: 32)
         }
         .onHover { isCapsuleHovered = $0 }
     }
 
     private var recordingIndicators: some View {
-        HStack(spacing: 4) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isAnimating || reduceMotion)) { context in
-                let phase = isAnimating && !reduceMotion ? context.date.timeIntervalSinceReferenceDate * .pi * 2 / 1.4 : 0
-                ZStack {
-                    Circle().fill(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: model.state == .finalizing ? "hourglass" : "mic.fill")
-                        .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
-                }
-                .frame(width: 26, height: 26).scaleEffect(1 + sin(phase) * 0.035)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isAnimating || reduceMotion)) { context in
+            let t = isAnimating && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0
+            let isWaveMode = model.state != .recording
+            let energy = currentVoiceEnergy
+            HStack(spacing: 14) {
+                liquidBadgeIcon(time: t, energy: energy, isWaveMode: isWaveMode)
+                RemoteVoiceLiquidDots(levels: model.levels, time: t, isWaveMode: isWaveMode, reduceMotion: reduceMotion)
             }
-            .frame(width: 27, height: 27)
-            Text("正在听").font(.system(size: 12, weight: .semibold)).fixedSize()
-            RemoteVoiceWaveformDecoration(levels: model.levels).frame(width: 30, height: 22)
+            .padding(.horizontal, 4)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("正在聆听，遥控器返回键取消")
+        .accessibilityLabel(model.state.progressLabel ?? "正在聆听，遥控器返回键取消")
+    }
+
+    private func liquidBadgeIcon(time: TimeInterval, energy: CGFloat, isWaveMode: Bool) -> some View {
+        let pulse: CGFloat = reduceMotion ? 1.0 : 1.0 + CGFloat(sin(time * 3.8)) * 0.025 + energy * 0.055
+        let iconName = model.state == .finalizing ? "waveform" : (model.state == .writing ? "arrow.up.doc.fill" : "mic.fill")
+        let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        return ZStack {
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.22, green: 0.67, blue: 1.0),
+                            Color(red: 0.02, green: 0.46, blue: 0.96)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.08), Color.clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+            shape
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.72), Color.white.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            Image(systemName: iconName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+                .opacity(isWaveMode && !reduceMotion ? 0.78 + 0.22 * sin(time * 5.0) : 1.0)
+        }
+        .frame(width: 28, height: 28)
+        .scaleEffect(pulse)
+        .shadow(color: Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.32 + Double(energy) * 0.28), radius: 6, y: 2)
     }
 }
 
 private struct RemoteVoiceSurface<Content: View>: View {
     enum Tone { case standard, accent }
     enum Form { case capsule, preview }
+    enum GlassStyle { case clear, regular }
+
     var tone: Tone = .standard
     var form: Form = .capsule
+    var glassStyle: GlassStyle = .clear
+    var shimmerActive: Bool = false
+    var energy: CGFloat = 0
     @ViewBuilder let content: Content
 
     var body: some View {
+        let padded = content
+            .padding(.horizontal, form == .preview ? 12 : 11)
+            .padding(.vertical, form == .preview ? 10 : 8)
+
+        if #available(macOS 26.0, *) {
+            modernLiquidGlassBody(padded)
+        } else {
+            legacyGlassBody(padded)
+        }
+    }
+
+    @available(macOS 26.0, *)
+    @ViewBuilder
+    private func modernLiquidGlassBody<V: View>(_ inner: V) -> some View {
+        if form == .preview {
+            let rect = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            inner
+                .glassEffect(.regular, in: rect)
+                .overlay {
+                    rect.stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.45), Color.white.opacity(0.10), Color.white.opacity(0.24)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.9
+                    )
+                    .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
+        } else {
+            let glass: Glass = {
+                if tone == .accent {
+                    return .regular.tint(Color.accentColor.opacity(0.65))
+                }
+                return glassStyle == .clear ? .clear.interactive() : .regular
+            }()
+            inner
+                .glassEffect(glass, in: Capsule())
+                .overlay {
+                    RemoteVoiceLiquidRim(
+                        isClearStyle: glassStyle == .clear && tone == .standard,
+                        shimmerActive: shimmerActive,
+                        energy: energy
+                    )
+                }
+                .shadow(color: .black.opacity(0.26), radius: 14, x: 0, y: 6)
+        }
+    }
+
+    @ViewBuilder
+    private func legacyGlassBody<V: View>(_ inner: V) -> some View {
         let shape = RemoteVoiceSurfaceShape(isPreview: form == .preview)
-        content
-            .padding(form == .preview ? 10 : 8)
-            .padding(.bottom, form == .preview ? 6 : 0)
+        inner
             .background {
-                shape.fill(tone == .accent
-                    ? AnyShapeStyle(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    : AnyShapeStyle(Color(nsColor: .windowBackgroundColor)))
-                .overlay { if tone == .standard { shape.fill(Color.accentColor.opacity(0.06)) } }
+                if tone == .accent {
+                    shape.fill(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                } else {
+                    shape.fill(.ultraThinMaterial)
+                }
             }
-            .overlay { shape.stroke(Color.accentColor.opacity(0.24), lineWidth: 1) }
-            .shadow(color: .black.opacity(0.18), radius: 9, x: 0, y: 4)
+            .overlay {
+                RemoteVoiceLiquidRim(
+                    isClearStyle: glassStyle == .clear && tone == .standard,
+                    shimmerActive: shimmerActive,
+                    energy: energy,
+                    isPreview: form == .preview
+                )
+            }
+            .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 5)
+    }
+}
+
+private struct RemoteVoiceLiquidRim: View {
+    let isClearStyle: Bool
+    let shimmerActive: Bool
+    let energy: CGFloat
+    var isPreview: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !shimmerActive || reduceMotion)) { context in
+            let t = shimmerActive && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0
+            let angle = Angle.degrees((t * 42).truncatingRemainder(dividingBy: 360))
+            let boost = Double(energy) * 0.22
+            if isPreview {
+                let rect = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                rect.stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.12), Color.white.opacity(0.28)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            } else {
+                ZStack {
+                    // 外圈镜面流光折射边（随时间和声波能量流动变化）
+                    Capsule()
+                        .strokeBorder(
+                            AngularGradient(
+                                gradient: Gradient(stops: [
+                                    .init(color: Color.white.opacity((isClearStyle ? 0.88 : 0.55) + boost), location: 0.00),
+                                    .init(color: Color(red: 0.65, green: 0.94, blue: 1.0).opacity(0.28 + boost * 0.6), location: 0.16),
+                                    .init(color: Color.white.opacity(0.12), location: 0.36),
+                                    .init(color: Color.white.opacity((isClearStyle ? 0.68 : 0.40) + boost * 0.8), location: 0.52),
+                                    .init(color: Color(red: 0.58, green: 0.88, blue: 1.0).opacity(0.22), location: 0.72),
+                                    .init(color: Color.white.opacity(0.14), location: 0.86),
+                                    .init(color: Color.white.opacity((isClearStyle ? 0.88 : 0.55) + boost), location: 1.00)
+                                ]),
+                                center: .center,
+                                angle: angle
+                            ),
+                            lineWidth: isClearStyle ? 1.25 : 0.95
+                        )
+                        .blendMode(.plusLighter)
+
+                    // 内圈二次光学透镜折射环（复刻 Apple Liquid Glass 标志性双层玻璃厚度感）
+                    if isClearStyle {
+                        Capsule()
+                            .inset(by: 2.6)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.36 + boost * 0.5),
+                                        Color.white.opacity(0.04),
+                                        Color(red: 0.68, green: 0.95, blue: 1.0).opacity(0.12),
+                                        Color.white.opacity(0.26 + boost * 0.4)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.8
+                            )
+                            .blendMode(.plusLighter)
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -1091,28 +1281,53 @@ private struct RemoteVoiceSurfaceShape: Shape {
     let isPreview: Bool
     func path(in rect: CGRect) -> Path {
         guard isPreview else { return Capsule().path(in: rect) }
-        let body = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: max(0, rect.height - 6))
-        var path = Path(roundedRect: body, cornerRadius: min(10, body.width / 2, body.height / 2), style: .continuous)
-        path.addLines([CGPoint(x: rect.midX - 6, y: body.maxY), CGPoint(x: rect.midX, y: rect.maxY), CGPoint(x: rect.midX + 6, y: body.maxY)])
-        return path
+        return RoundedRectangle(cornerRadius: 16, style: .continuous).path(in: rect)
     }
 }
 
-private struct RemoteVoiceWaveformDecoration: View {
+private struct RemoteVoiceLiquidDots: View {
     let levels: [Float]
+    let time: TimeInterval
+    let isWaveMode: Bool
+    let reduceMotion: Bool
+    private let dotCount = 5
+
     var body: some View {
-        GeometryReader { proxy in
-            let mid = proxy.size.height / 2, step = proxy.size.width / CGFloat(levels.count)
-            Path { path in
-                for (i, level) in levels.enumerated() {
-                    let x = (CGFloat(i) + 0.5) * step, h = 1.5 + CGFloat(level) * (mid - 2)
-                    path.move(to: CGPoint(x: x, y: mid - h)); path.addLine(to: CGPoint(x: x, y: mid + h))
-                }
+        HStack(spacing: 7.5) {
+            ForEach(0..<dotCount, id: \.self) { index in
+                let amp = amplitude(for: index)
+                let scale = reduceMotion ? 1.0 : (0.88 + amp * 0.34)
+                let yOffset = reduceMotion ? 0.0 : (-amp * 3.8)
+                let opacity = reduceMotion ? 0.9 : (0.72 + amp * 0.28)
+                Circle()
+                    .fill(Color.white.opacity(opacity))
+                    .frame(width: 6.2, height: 6.2)
+                    .scaleEffect(scale)
+                    .offset(y: yOffset)
+                    .shadow(color: Color.white.opacity(0.45 * amp), radius: 3.5, y: 0)
             }
-            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
         }
-        .mask(LinearGradient(colors: [.clear, .white, .white, .clear], startPoint: .leading, endPoint: .trailing))
+        .frame(height: 24)
         .allowsHitTesting(false)
+    }
+
+    private func amplitude(for index: Int) -> CGFloat {
+        if reduceMotion { return 0.35 }
+        let phase = time * (isWaveMode ? 5.2 : 3.2) - Double(index) * 0.65
+        let wave = CGFloat((sin(phase) + 1) * 0.5)
+        if isWaveMode {
+            return 0.15 + wave * 0.85
+        }
+        let sample: CGFloat = {
+            guard !levels.isEmpty else { return 0 }
+            let bucket = max(1, levels.count / dotCount)
+            let start = min(levels.count - 1, index * bucket)
+            let end = min(levels.count, start + bucket)
+            let slice = levels[start..<end]
+            let peak = slice.max() ?? 0
+            return CGFloat(min(1, max(0, peak * 1.35)))
+        }()
+        return min(1, sample * 0.85 + wave * 0.22)
     }
 }
 
