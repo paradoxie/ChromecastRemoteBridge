@@ -10,6 +10,7 @@ struct DictationVocabularySettings: View {
 
     var body: some View {
         let words = DictationVocabulary(vocabulary)
+        let status = words.validationError ?? (words.terms.isEmpty ? "尚未设置常用词" : (words.firstPassTerms(enabled: useOnFirstPass).isEmpty ? "首遍优先识别已关闭" : "首遍优先识别已开启"))
         HStack(spacing: 8) {
             Picker("听写格式", selection: $style) {
                 ForEach(DictationTextStyle.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -18,21 +19,31 @@ struct DictationVocabularySettings: View {
             .help("整理成文按句分段，并清理句首的“呃，”")
             Button("听写常用词…") { editing = true }
             Button("长回复口令…") { editingShortcuts = true }
-            Group {
-                if let error = words.validationError { Text(error) }
-                else if words.terms.isEmpty { Text("尚未设置常用词") }
-                else { Text(words.firstPassTerms(enabled: useOnFirstPass).isEmpty ? "首遍优先识别已关闭" : "首遍优先识别已开启") }
-            }.font(.caption).foregroundStyle(.secondary)
+            Text(status).font(.caption).foregroundStyle(.secondary)
         }
         .controlSize(.small)
         .sheet(isPresented: $editing) {
-            DictationVocabularyEditor(draft: vocabulary, useOnFirstPass: useOnFirstPass) { list, enabled in
-                vocabulary = list
-                useOnFirstPass = enabled
-            }
+            DictationVocabularyEditor(draft: vocabulary, useOnFirstPass: useOnFirstPass) { vocabulary = $0; useOnFirstPass = $1 }
         }
         .sheet(isPresented: $editingShortcuts) {
             DictationShortcutEditor(entries: DictationShortcut.saved(shortcuts)) { shortcuts = $0 }
+        }
+    }
+}
+
+private struct DictationSheetFooter: View {
+    let status: String?
+    let isError: Bool
+    let canSave: Bool
+    let cancel: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        HStack {
+            if let status { Text(status).font(.caption).foregroundStyle(isError ? Color.red : .secondary) }
+            Spacer()
+            Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+            Button("保存", action: save).keyboardShortcut(.defaultAction).disabled(!canSave)
         }
     }
 }
@@ -44,6 +55,7 @@ private struct DictationShortcutEditor: View {
     let save: (Data) -> Void
 
     var body: some View {
+        let error = DictationShortcut.validationError(entries)
         VStack(alignment: .leading, spacing: 10) {
             Text("长回复口令").font(.headline)
             Text("单独说「插入」加口令名称，就会在光标处输入对应正文。").font(.callout)
@@ -53,39 +65,25 @@ private struct DictationShortcutEditor: View {
                         ForEach(entries) { item in Text(item.name.isEmpty ? "新口令" : item.name).tag(item.id) }
                     }.frame(width: 130).accessibilityLabel("口令列表")
                     HStack {
-                        Button("新增") { let item = DictationShortcut(); entries.append(item); selected = item.id }
-                            .disabled(entries.count >= 32)
-                        Button("删除") {
-                            entries.removeAll { $0.id == selected }
-                            selected = entries.first?.id
-                        }.disabled(selected == nil)
+                        Button("新增") { let item = DictationShortcut(); entries.append(item); selected = item.id }.disabled(entries.count >= 32)
+                        Button("删除") { entries.removeAll { $0.id == selected }; selected = entries.first?.id }.disabled(selected == nil)
                     }
                 }
                 if let index = entries.firstIndex(where: { $0.id == selected }) {
                     VStack(alignment: .leading) {
-                        TextField("口令名称，例如「交付说明」", text: $entries[index].name)
-                            .accessibilityLabel("口令名称")
+                        TextField("口令名称，例如「交付说明」", text: $entries[index].name).accessibilityLabel("口令名称")
                         Text("输入正文").font(.caption)
-                        TextEditor(text: $entries[index].text).accessibilityLabel("输入正文")
-                            .border(.secondary.opacity(0.35))
+                        TextEditor(text: $entries[index].text).accessibilityLabel("输入正文").border(.secondary.opacity(0.35))
                     }.id(entries[index].id)
                 } else {
-                    Text("新增口令后，在这里填写正文。").foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text("新增口令后，在这里填写正文。").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }.frame(height: 175)
-            HStack {
-                if let error = DictationShortcut.validationError(entries) { Text(error).font(.caption).foregroundStyle(.red) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") {
-                    guard DictationShortcut.validationError(entries) == nil,
-                          let data = try? JSONEncoder().encode(entries) else { return }
-                    save(data)
-                    dismiss()
-                }.disabled(DictationShortcut.validationError(entries) != nil).keyboardShortcut(.defaultAction)
+            DictationSheetFooter(status: error, isError: true, canSave: error == nil, cancel: { dismiss() }) {
+                if error == nil, let data = try? JSONEncoder().encode(entries) { save(data); dismiss() }
             }
-        }.padding(16).frame(width: 540).onAppear { selected = entries.first?.id }
+        }
+        .padding(16).frame(width: 540).onAppear { selected = entries.first?.id }
     }
 }
 
@@ -120,25 +118,19 @@ private struct DictationCorrectionView: View {
     @FocusState private var editing: Bool
 
     var body: some View {
+        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         VStack(alignment: .leading, spacing: 12) {
-            TextEditor(text: $text).focused($editing).autocorrectionDisabled()
-                .accessibilityLabel("听写文字")
+            TextEditor(text: $text).focused($editing).autocorrectionDisabled().accessibilityLabel("听写文字")
             HStack {
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
-                if let beforeCorrection {
-                    Button("还原上次修订") { text = beforeCorrection }.disabled(text == beforeCorrection)
-                }
+                if let beforeCorrection { Button("还原上次修订") { text = beforeCorrection }.disabled(text == beforeCorrection) }
                 Spacer()
-                Button("复制修订", action: { copy(text) })
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button(hasInsertion ? "写回原处" : "保留待取回", action: { apply(text) })
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("复制修订") { copy(text) }.disabled(empty)
+                Button(hasInsertion ? "写回原处" : "保留待取回") { apply(text) }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command).disabled(empty)
             }
         }
-        .padding(16)
-        .onAppear { editing = true }
+        .padding(16).onAppear { editing = true }
     }
 }
 
@@ -153,24 +145,17 @@ struct DictationVocabularyEditor: View {
         let hasWords = !words.firstPassTerms(enabled: true).isEmpty
         VStack(alignment: .leading, spacing: 12) {
             Text("听写常用词").font(.headline)
-            Text("填入常说的软件名、人名或术语，用换行、逗号或顿号分隔。")
-                .font(.callout).foregroundStyle(.secondary)
+            Text("填入常说的软件名、人名或术语，用换行、逗号或顿号分隔。").font(.callout).foregroundStyle(.secondary)
             TextEditor(text: $draft)
                 .font(.body).padding(5)
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: .separatorColor)))
                 .accessibilityLabel("听写常用词")
             Toggle("首遍听写优先识别这些词", isOn: Binding(get: { hasWords && useOnFirstPass }, set: { useOnFirstPass = $0 }))
                 .disabled(!hasWords)
-            HStack {
-                Text(words.validationError ?? "已设置 \(words.terms.count) 个词")
-                    .font(.caption).foregroundStyle(words.validationError == nil ? Color.secondary : .red)
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") {
-                    save(words.terms.joined(separator: "，"), hasWords && useOnFirstPass)
-                    dismiss()
-                }
-                    .keyboardShortcut(.defaultAction).disabled(words.validationError != nil)
+            DictationSheetFooter(status: words.validationError ?? "已设置 \(words.terms.count) 个词",
+                                 isError: words.validationError != nil, canSave: words.validationError == nil, cancel: { dismiss() }) {
+                save(words.terms.joined(separator: "，"), hasWords && useOnFirstPass)
+                dismiss()
             }
         }
         .padding(20).frame(width: 400, height: 270)
@@ -178,13 +163,10 @@ struct DictationVocabularyEditor: View {
 }
 
 struct DictationReviewView: View {
-    let original: String
-    let candidate: String
+    let original: String, candidate: String
     let canReplace: Bool
     let note: String?
-    let keep: () -> Void
-    let copy: () -> Void
-    let replace: () -> Void
+    let keep: () -> Void, copy: () -> Void, replace: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

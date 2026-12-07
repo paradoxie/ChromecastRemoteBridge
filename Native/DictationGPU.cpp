@@ -14,6 +14,8 @@ using mx::array;
 namespace {
 constexpr int blocks = 28, hidden = 2048, head = 128, vocab = 151936;
 
+void clearCache() noexcept { try { mx::clear_cache(); } catch (...) {} }
+
 struct Decoder {
     std::unordered_map<std::string, array> weights;
     std::array<std::optional<array>, blocks> keys, values;
@@ -23,39 +25,35 @@ struct Decoder {
 
     const array &get(const std::string &name) const { return weights.at(name); }
     array linear(const std::string &name, const array &x) const {
-        return mx::quantized_matmul(x, get(name + ".weight"), get(name + ".scales"),
-                                    get(name + ".biases"), true, 64, 4);
+        return mx::quantized_matmul(x, get(name + ".weight"), get(name + ".scales"), get(name + ".biases"), true, 64, 4);
     }
+
     explicit Decoder(const std::string &directory) {
         auto loaded = mx::load_safetensors(directory + "/model.safetensors");
         std::vector<array> resident;
         for (auto &[name, tensor] : loaded.first) {
-            if (name.rfind("model.", 0) != 0)
-                continue;
-            auto key = name.substr(6);
+            if (name.rfind("model.", 0) != 0) continue;
             resident.push_back(tensor);
-            weights.emplace(std::move(key), tensor);
+            weights.emplace(name.substr(6), tensor);
         }
-        if (get("embed_tokens.weight").shape() != mx::Shape{vocab, hidden / 8} ||
-            get("embed_tokens.scales").shape() != mx::Shape{vocab, hidden / 64} ||
-            get("embed_tokens.biases").shape() != mx::Shape{vocab, hidden / 64} ||
-            get("embed_tokens.weight").dtype() != mx::uint32 ||
-            get("embed_tokens.scales").dtype() != mx::bfloat16 ||
-            get("embed_tokens.biases").dtype() != mx::bfloat16)
+        const auto &w = get("embed_tokens.weight"), &s = get("embed_tokens.scales"), &b = get("embed_tokens.biases");
+        if (w.shape() != mx::Shape{vocab, hidden / 8} || s.shape() != mx::Shape{vocab, hidden / 64} ||
+            b.shape() != mx::Shape{vocab, hidden / 64} || w.dtype() != mx::uint32 ||
+            s.dtype() != mx::bfloat16 || b.dtype() != mx::bfloat16)
             throw std::runtime_error("unsupported ASR checkpoint");
         mx::eval(resident);
-        embeddingCodes = get("embed_tokens.weight").data<uint32_t>();
-        embeddingScales =
-            reinterpret_cast<const uint16_t *>(get("embed_tokens.scales").data<mx::bfloat16_t>());
-        embeddingBiases =
-            reinterpret_cast<const uint16_t *>(get("embed_tokens.biases").data<mx::bfloat16_t>());
+        embeddingCodes = w.data<uint32_t>();
+        embeddingScales = reinterpret_cast<const uint16_t *>(s.data<mx::bfloat16_t>());
+        embeddingBiases = reinterpret_cast<const uint16_t *>(b.data<mx::bfloat16_t>());
     }
+
     static float widen(uint16_t b) {
         uint32_t bits = uint32_t(b) << 16;
         float f;
         std::memcpy(&f, &bits, sizeof(f));
         return f;
     }
+
     void embedding(float *out, int token) const {
         for (int g = 0; g < hidden / 64; ++g) {
             size_t idx = size_t(token) * (hidden / 64) + g;
@@ -71,115 +69,74 @@ struct Decoder {
             }
         }
     }
+
     int forward(const float *input, int n, int pos, int predict, int *choices = nullptr) {
         auto x = array(input, {1, n, hidden});
         for (int i = 0; i < blocks; ++i) {
-            const std::string layer = "layers." + std::to_string(i) + ".";
-            const auto attn = layer + "self_attn.";
+            const std::string layer = "layers." + std::to_string(i) + ".", attn = layer + "self_attn.", mlp = layer + "mlp.";
             auto z = mx::fast::rms_norm(x, get(layer + "input_layernorm.weight"), 1e-6f);
             auto proj = [&](const char *name, int heads) {
-                return mx::transpose(mx::reshape(linear(attn + name, z), {1, n, heads, head}),
-                                     {0, 2, 1, 3});
+                return mx::transpose(mx::reshape(linear(attn + name, z), {1, n, heads, head}), {0, 2, 1, 3});
             };
             auto rotate = [&](array a, const char *name) {
-                auto norm = mx::fast::rms_norm(a, get(attn + name), 1e-6f);
-                return mx::fast::rope(norm, head, false, 1e6f, 1.f, pos);
+                return mx::fast::rope(mx::fast::rms_norm(a, get(attn + name), 1e-6f), head, false, 1e6f, 1.f, pos);
             };
-            auto q = rotate(proj("q_proj", 16), "q_norm.weight");
-            auto k = rotate(proj("k_proj", 8), "k_norm.weight");
-            auto v = proj("v_proj", 8);
+            auto q = rotate(proj("q_proj", 16), "q_norm.weight"), k = rotate(proj("k_proj", 8), "k_norm.weight"), v = proj("v_proj", 8);
             if (pos) {
-                // Vocabulary lookahead can roll the cursor back into an already evaluated cache.
-                auto append = [&](const std::optional<array> &previous, array next) {
-                    if (!previous || previous->shape(2) < pos)
-                        throw std::runtime_error("invalid ASR cache position");
-                    auto prefix = previous->shape(2) == pos
-                                      ? *previous
-                                      : mx::slice(*previous, {0, 0, 0, 0}, {1, 8, pos, head});
+                auto append = [&](const std::optional<array> &prev, array next) {
+                    if (!prev || prev->shape(2) < pos) throw std::runtime_error("invalid ASR cache position");
+                    auto prefix = prev->shape(2) == pos ? *prev : mx::slice(*prev, {0, 0, 0, 0}, {1, 8, pos, head});
                     return mx::concatenate({prefix, next}, 2);
                 };
                 k = append(keys[i], k);
                 v = append(values[i], v);
             }
-            keys[i] = k;
-            values[i] = v;
-            auto a = mx::fast::scaled_dot_product_attention(q, k, v, 1.f / std::sqrt(float(head)),
-                                                            n > 1 ? "causal" : "");
-            a = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {1, n, hidden});
-            x = mx::add(x, linear(attn + "o_proj", a));
+            keys[i] = k; values[i] = v;
+            auto a = mx::fast::scaled_dot_product_attention(q, k, v, 1.f / std::sqrt(float(head)), n > 1 ? "causal" : "");
+            x = mx::add(x, linear(attn + "o_proj", mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {1, n, hidden})));
             z = mx::fast::rms_norm(x, get(layer + "post_attention_layernorm.weight"), 1e-6f);
-            auto mlp = layer + "mlp.";
             auto gate = linear(mlp + "gate_proj", z);
-            auto gated = mx::multiply(mx::multiply(gate, mx::sigmoid(gate)), linear(mlp + "up_proj", z));
-            x = mx::add(x, linear(mlp + "down_proj", gated));
+            x = mx::add(x, linear(mlp + "down_proj", mx::multiply(mx::multiply(gate, mx::sigmoid(gate)), linear(mlp + "up_proj", z))));
         }
         if (!predict) {
             std::vector<array> cache;
-            for (int i = 0; i < blocks; ++i) {
-                cache.push_back(*keys[i]);
-                cache.push_back(*values[i]);
-            }
+            cache.reserve(blocks * 2);
+            for (int i = 0; i < blocks; ++i) { cache.push_back(*keys[i]); cache.push_back(*values[i]); }
             mx::eval(cache);
             return 0;
         }
-        if (predict < n)
-            x = mx::slice(x, {0, n - predict, 0}, {1, n, hidden});
+        if (predict < n) x = mx::slice(x, {0, n - predict, 0}, {1, n, hidden});
         logits = linear("embed_tokens", mx::fast::rms_norm(x, get("norm.weight"), 1e-6f));
         auto best = mx::argmax(*logits, 2);
-        if (!choices)
-            return int(best.item<uint32_t>());
+        if (!choices) return int(best.item<uint32_t>());
         mx::eval(best);
-        auto ids = best.data<uint32_t>();
-        for (int i = 0; i < predict; ++i)
-            choices[i] = int(ids[i]);
+        std::transform(best.data<uint32_t>(), best.data<uint32_t>() + predict, choices, [](uint32_t id) { return int(id); });
         return 0;
     }
 };
+
 void *openModel(const char *path) {
     try {
-        if (!mx::metal::is_available())
-            return nullptr;
+        if (!mx::metal::is_available()) return nullptr;
         mx::set_cache_limit(32u << 20);
         return new Decoder(path);
-    } catch (...) {
-        try {
-            mx::clear_cache();
-        } catch (...) {
-        }
-        return nullptr;
-    }
+    } catch (...) { clearCache(); return nullptr; }
 }
-void closeModel(void *model) {
-    delete static_cast<Decoder *>(model);
+void closeModel(void *m) { delete static_cast<Decoder *>(m); clearCache(); }
+void embedding(void *m, float *out, int token) { static_cast<Decoder *>(m)->embedding(out, token); }
+int forward(void *m, const float *x, int n, int pos, int predict) {
+    try { return static_cast<Decoder *>(m)->forward(x, n, pos, predict); } catch (...) { return -1; }
+}
+const float *scores(void *m) { return static_cast<Decoder *>(m)->logits->data<float>(); }
+int verify(void *m, const float *input, int n, const int *draft, int count, int *choices) {
     try {
-        mx::clear_cache();
-    } catch (...) {
-    }
-}
-void embedding(void *model, float *out, int token) {
-    static_cast<Decoder *>(model)->embedding(out, token);
-}
-int forward(void *model, const float *x, int n, int pos, int predict) {
-    try {
-        return static_cast<Decoder *>(model)->forward(x, n, pos, predict);
-    } catch (...) {
-        return -1;
-    }
-}
-const float *scores(void *model) { return static_cast<Decoder *>(model)->logits->data<float>(); }
-int verify(void *model, const float *input, int n, const int *draft, int count, int *choices) {
-    try {
-        auto *decoder = static_cast<Decoder *>(model);
-        if (!count)
-            return decoder->forward(input, n, 0, 1, choices);
-        std::vector<float> sequence(size_t(n + count) * hidden);
-        std::copy_n(input, size_t(n) * hidden, sequence.data());
-        for (int i = 0; i < count; i++)
-            decoder->embedding(sequence.data() + size_t(n + i) * hidden, draft[i]);
-        return decoder->forward(sequence.data(), n + count, 0, count + 1, choices);
-    } catch (...) {
-        return -1;
-    }
+        auto *d = static_cast<Decoder *>(m);
+        if (!count) return d->forward(input, n, 0, 1, choices);
+        std::vector<float> seq(size_t(n + count) * hidden);
+        std::copy_n(input, size_t(n) * hidden, seq.data());
+        for (int i = 0; i < count; i++) d->embedding(seq.data() + size_t(n + i) * hidden, draft[i]);
+        return d->forward(seq.data(), n + count, 0, count + 1, choices);
+    } catch (...) { return -1; }
 }
 }
 extern "C" const bridge_gpu_api *bridge_mlx_api_v1() {

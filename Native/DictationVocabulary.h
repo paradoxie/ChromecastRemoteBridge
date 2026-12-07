@@ -1,16 +1,9 @@
 /* Included in the pinned CPU decoder, where the normalized output state is available. */
-static void tok_embed_bf16_to_f32(float *dst, const qwen_decoder_t *decoder, int token, int width);
+static void dictation_embed(float *dst, const qwen_decoder_t *decoder, int token, int width);
 enum { dictation_max_words = 32, dictation_max_forms = 2 * dictation_max_words };
 
-struct dictation_form {
-    int *tokens;
-    int count;
-};
-
-struct dictation_vocabulary {
-    struct dictation_form forms[dictation_max_forms];
-    int count;
-};
+struct dictation_form { int *tokens, count; };
+struct dictation_vocabulary { struct dictation_form forms[dictation_max_forms]; int count; };
 
 static qwen_tokenizer_t *dictation_tokenizer(qwen_ctx_t *ctx) {
     if (!ctx->dictation_tokenizer) {
@@ -22,8 +15,7 @@ static qwen_tokenizer_t *dictation_tokenizer(qwen_ctx_t *ctx) {
 }
 
 static float dictation_token_score(const qwen_ctx_t *ctx, int token) {
-    if (ctx->decoder.dictation_gpu)
-        return bridge_gpu_library()->scores(ctx->decoder.dictation_gpu)[token];
+    if (ctx->decoder.dictation_gpu) return bridge_gpu_library()->scores(ctx->decoder.dictation_gpu)[token];
     int width = ctx->config.dec_hidden;
     const uint16_t *row = ctx->decoder.tok_embeddings_bf16 + (size_t)token * width;
     float score = 0;
@@ -37,19 +29,17 @@ static float dictation_token_score(const qwen_ctx_t *ctx, int token) {
 }
 
 static int dictation_in_top_five(const qwen_ctx_t *ctx, int token) {
-    int size = ctx->config.vocab_size;
-    if (ctx->decoder.dictation_gpu) {
-        const float *logits = bridge_gpu_library()->scores(ctx->decoder.dictation_gpu);
-        int higher = 0;
-        for (int i = 0; i < size && higher < 5; i++) higher += logits[i] > logits[token];
-        return higher < 5;
+    int size = ctx->config.vocab_size, higher = 0;
+    float *heap = NULL;
+    const float *logits = ctx->decoder.dictation_gpu ? bridge_gpu_library()->scores(ctx->decoder.dictation_gpu) : NULL;
+    if (!logits) {
+        heap = malloc((size_t)size * sizeof(float));
+        if (!heap) return 0;
+        qwen_linear_nobias_bf16(heap, ctx->dec_x, ctx->decoder.tok_embeddings_bf16, 1, ctx->config.dec_hidden, size);
+        logits = heap;
     }
-    float *scores = malloc((size_t)size * sizeof(float));
-    if (!scores) return 0;
-    qwen_linear_nobias_bf16(scores, ctx->dec_x, ctx->decoder.tok_embeddings_bf16, 1, ctx->config.dec_hidden, size);
-    int higher = 0;
-    for (int i = 0; i < size && higher < 5; i++) higher += scores[i] > scores[token];
-    free(scores);
+    for (int i = 0; i < size && higher < 5; i++) higher += logits[i] > logits[token];
+    free(heap);
     return higher < 5;
 }
 
@@ -58,13 +48,11 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
     if (greedy < 0 || greedy >= QWEN_TOKEN_ENDOFTEXT) return greedy;
     const char *piece = qwen_tokenizer_decode(tokenizer, greedy);
     while (*piece == ' ') piece++;
-    // Keep spelled-out initials and numbers. A lone G is insufficient evidence for GitHub.
     if ((isalpha((unsigned char)piece[0]) && !piece[1]) ||
         piece[strspn(piece, "0123456789.,!?-:;/()[] ")] == '\0') return greedy;
 
-    int chosen = greedy;
+    int chosen = greedy, positions[dictation_max_forms];
     float best = dictation_token_score(ctx, greedy);
-    int positions[dictation_max_forms];
     for (int i = 0; i < ctx->dictation_words->count; i++) {
         const struct dictation_form *form = &ctx->dictation_words->forms[i];
         int prefix = form->count - 1;
@@ -72,12 +60,8 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
         while (prefix && memcmp(form->tokens, history + used - prefix, prefix * sizeof(int)) != 0) prefix--;
         positions[i] = prefix;
         int next = form->tokens[prefix];
-        // A fragment can also begin an unrelated word. Give it less weight than a complete name.
         float score = dictation_token_score(ctx, next) + (form->count == 1 ? 2.8f : 1.0f);
-        if (score > best) {
-            best = score;
-            chosen = next;
-        }
+        if (score > best) { best = score; chosen = next; }
     }
     if (chosen == greedy || !dictation_in_top_five(ctx, chosen)) return greedy;
     for (int i = 0; i < ctx->dictation_words->count; i++) {
@@ -86,12 +70,9 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
         else if (++positions[i] == form->count) return chosen;
     }
 
-    // Only commit a fragment if ordinary decoding completes the name. The next real step
-    // overwrites the speculative cache rows. Long names can still match after a natural prefix.
-    int saved_length = ctx->kv_cache_len;
-    int next = chosen, complete = 0, pending = 1;
+    int saved_length = ctx->kv_cache_len, next = chosen, complete = 0, pending = 1;
     for (int step = 0; step < 4 && pending && !complete; step++) {
-        tok_embed_bf16_to_f32(embedding, &ctx->decoder, next, ctx->config.dec_hidden);
+        dictation_embed(embedding, &ctx->decoder, next, ctx->config.dec_hidden);
         next = qwen_decoder_forward(ctx, embedding);
         pending = 0;
         for (int i = 0; i < ctx->dictation_words->count; i++) {
@@ -108,8 +89,7 @@ static int dictation_choose_token(qwen_ctx_t *ctx, const qwen_tokenizer_t *token
 
 char *bridge_transcribe_with_vocabulary(qwen_ctx_t *ctx, const float *samples, int count, const char *words) {
     if (!ctx || !samples || count <= 0) return NULL;
-    if (!words || !*words || strnlen(words, 4097) > 4096)
-        return qwen_transcribe_audio(ctx, samples, count);
+    if (!words || !*words || strnlen(words, 4097) > 4096) return qwen_transcribe_audio(ctx, samples, count);
     qwen_tokenizer_t *tokenizer = dictation_tokenizer(ctx);
     if (!tokenizer) return NULL;
     struct dictation_vocabulary vocab = {0};
@@ -119,18 +99,14 @@ char *bridge_transcribe_with_vocabulary(qwen_ctx_t *ctx, const float *samples, i
         memcpy(spelling + 1, words, length);
         spelling[length + 1] = '\0';
         for (int offset = 0; length && offset <= 1; offset++) {
-            int size = 0;
+            int size = 0, j = 0;
             int *tokens = qwen_tokenizer_encode(tokenizer, spelling + offset, &size);
-            int j = 0;
-            while (tokens && j < size && tokens[j] >= 0 && tokens[j] < QWEN_TOKEN_ENDOFTEXT &&
-                   tokens[j] < ctx->config.vocab_size) j++;
+            while (tokens && j < size && tokens[j] >= 0 && tokens[j] < QWEN_TOKEN_ENDOFTEXT && tokens[j] < ctx->config.vocab_size) j++;
             if (size > 0 && j == size) vocab.forms[vocab.count++] = (struct dictation_form){tokens, size};
             else free(tokens);
         }
-        words += length;
-        if (*words) words++;
+        words += length + (*words != '\0');
     }
-    // The context already serializes inference. Borrow the list for this call so retries start clean.
     ctx->dictation_words = vocab.count ? &vocab : NULL;
     char *text = qwen_transcribe_audio(ctx, samples, count);
     ctx->dictation_words = NULL;

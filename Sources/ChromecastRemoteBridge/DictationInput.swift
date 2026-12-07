@@ -2,27 +2,43 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+enum DictationPasteboard {
+    // A pasteboard item can lose its lazy representations as soon as another owner takes over.
+    @discardableResult static func copy(_ text: String, to board: NSPasteboard) -> Bool {
+        if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return false }
+        board.prepareForNewContents(with: .currentHostOnly)
+        return board.setString(text, forType: .string)
+    }
+}
+
+private extension AXUIElement {
+    func attr(_ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success ? value : nil
+    }
+    func string(_ name: String) -> String? { attr(name) as? String }
+    func bool(_ name: String) -> Bool? { attr(name) as? Bool }
+    func element(_ name: String) -> AXUIElement? {
+        guard let value = attr(name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+    func param(_ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(self, name as CFString, parameter, &value) == .success ? value : nil
+    }
+}
+
 struct DictationRecovery {
     static let lifetime: Duration = .seconds(600)
     enum Reason: String {
-        case unconfirmed = "未确认写入"
-        case dispatched = "写入待核对"
-        case chooseCaret = "请确认光标"
-        case incomplete = "听写中断"
-        case preview = "含未定稿预览"
+        case unconfirmed = "未确认写入", dispatched = "写入待核对", chooseCaret = "请确认光标", incomplete = "听写中断", preview = "含未定稿预览"
     }
     struct Entry {
-        let turn: Int
-        let text: String
-        let incomplete: Bool
-        let expires: ContinuousClock.Instant
+        let turn: Int, text: String, incomplete: Bool, expires: ContinuousClock.Instant
     }
     private(set) var entries: [Entry] = []
 
-    mutating func expire(at now: ContinuousClock.Instant = .now) {
-        entries.removeAll { $0.expires <= now }
-    }
-
+    mutating func expire(at now: ContinuousClock.Instant = .now) { entries.removeAll { $0.expires <= now } }
     mutating func remove(turn: Int) { entries.removeAll { $0.turn == turn } }
 
     mutating func save(_ text: String, turn: Int, incomplete: Bool = false, at now: ContinuousClock.Instant = .now) {
@@ -47,34 +63,31 @@ struct DictationTarget {
     let activity: () -> UInt64
 
     static func capture(activity: @escaping () -> UInt64 = { DictationTarget.interaction }, frontmostPID: @escaping () -> pid_t?) -> Self? {
-        guard !IsSecureEventInputEnabled(), let pid = frontmostPID(),
-              pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        guard !IsSecureEventInputEnabled(), let pid = frontmostPID(), pid != ProcessInfo.processInfo.processIdentifier else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
         // Chromium 可能在辅助功能客户端首次请求时才创建编辑器节点。
-        let focus = elementAttribute(app, kAXFocusedUIElementAttribute)
+        let focus = app.element(kAXFocusedUIElementAttribute)
         guard allowsPaste(in: focus) else { return nil }
-        let window = elementAttribute(app, kAXFocusedWindowAttribute)
-        return Self(pid: pid, window: window, responder: focus,
-                    document: documentID(of: window),
-                    title: window.flatMap { attribute($0, kAXTitleAttribute) as? String }, frontmostPID: frontmostPID, activity: activity)
+        let window = app.element(kAXFocusedWindowAttribute)
+        return Self(pid: pid, window: window, responder: focus, document: documentID(of: window),
+                    title: window?.string(kAXTitleAttribute), frontmostPID: frontmostPID, activity: activity)
     }
 
     private func currentApp() -> AXUIElement? {
         guard !IsSecureEventInputEnabled(), frontmostPID() == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
-        guard Self.same(window, Self.elementAttribute(app, kAXFocusedWindowAttribute)),
-              Self.documentID(of: window) == document else { return nil }
+        guard Self.same(window, app.element(kAXFocusedWindowAttribute)), Self.documentID(of: window) == document else { return nil }
         return app
     }
 
     private static func documentID(of window: AXUIElement?) -> String? {
-        guard let window, let value = attribute(window, kAXDocumentAttribute) else { return nil }
+        guard let value = window?.attr(kAXDocumentAttribute) else { return nil }
         return (value as? URL)?.absoluteString ?? value as? String
     }
 
-    private var currentTitle: String? { window.flatMap { Self.attribute($0, kAXTitleAttribute) as? String } }
+    private var currentTitle: String? { window?.string(kAXTitleAttribute) }
 
     private static func same(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
         if let lhs, let rhs { return CFEqual(lhs, rhs) }
@@ -83,15 +96,14 @@ struct DictationTarget {
 
     var acceptsKeyboardInput: Bool {
         guard let app = currentApp() else { return false }
-        let current = Self.elementAttribute(app, kAXFocusedUIElementAttribute)
+        let current = app.element(kAXFocusedUIElementAttribute)
         return Self.same(responder, current) && Self.allowsPaste(in: current)
     }
 
     var allowsExplicitTyping: Bool {
         guard acceptsKeyboardInput else { return false }
         guard let responder else { return window != nil }
-        let role = Self.attribute(responder, kAXRoleAttribute) as? String
-        return focusedField() != nil || [kAXWindowRole, kAXGroupRole, "AXWebArea"].contains(role ?? "")
+        return focusedField() != nil || [kAXWindowRole, kAXGroupRole, "AXWebArea"].contains(responder.string(kAXRoleAttribute) ?? "")
     }
 
     struct Destination {
@@ -113,16 +125,14 @@ struct DictationTarget {
         }
 
         var canTypeWithoutReadback: Bool {
-            guard interaction == target.activity(), target.currentTitle == target.title,
-                  target.allowsExplicitTyping else { return false }
+            guard interaction == target.activity(), target.currentTitle == target.title, target.allowsExplicitTyping else { return false }
             guard let selection, let field, let context else { return true }
             return (!context.isReadable(at: selection) || !DictationTarget.supportsRangeReadback(field)) && target.hasFocus(field)
                 && DictationTarget.position(in: field, checkPlaceholder: selection.emptyParagraph) == selection && Context(field, selection) == context
         }
 
         func isCurrent(after preceding: Insertion?) -> Bool {
-            guard interaction == target.activity(),
-                  let field, let selection, let context, target.hasFocus(field),
+            guard interaction == target.activity(), let field, let selection, let context, target.hasFocus(field),
                   let now = DictationTarget.position(in: field, checkPlaceholder: selection.emptyParagraph) else { return false }
             if now == selection, target.currentTitle == target.title {
                 return (now.emptyParagraph || context.isReadable(at: now)) && Context(field, now) == context
@@ -141,29 +151,20 @@ struct DictationTarget {
     }
 
     struct Context: Equatable {
-        let left: String?
-        let right: String?
-        let selected: String?
+        let left: String?, right: String?, selected: String?
 
         init(_ field: AXUIElement, _ position: Position) {
-            let start = position.location
-            let end = start + position.length
-            let leftSize = min(24, start)
-            let rightSize = min(24, position.count.map { max(0, $0 - end) } ?? 24)
+            let start = position.location, end = start + position.length
+            let leftSize = min(24, start), rightSize = min(24, position.count.map { max(0, $0 - end) } ?? 24)
             func sample(_ location: Int, _ length: Int) -> String? {
-                guard length > 0 else { return "" }
-                return DictationTarget.text(in: field, range: CFRange(location: location, length: length))
+                length > 0 ? DictationTarget.text(in: field, range: CFRange(location: location, length: length)) : ""
             }
             left = sample(start - leftSize, leftSize)
-            var length = rightSize
-            var next = sample(end, length)
+            var length = rightSize, next = sample(end, length)
             if next == nil, DictationTarget.supportsRangeReadback(field) {
-                while next == nil && length > 1 {
-                    length /= 2
-                    next = sample(end, length)
-                }
+                while next == nil && length > 1 { length /= 2; next = sample(end, length) }
                 if next == nil, let count = position.count, count <= 16_384,
-                   let value = DictationTarget.attribute(field, kAXValueAttribute) as? String, value.utf16.count == count,
+                   let value = field.string(kAXValueAttribute), value.utf16.count == count,
                    let prefix = sample(0, end), prefix == value.replacingOccurrences(of: "\n", with: "") { next = "" }
             }
             right = next
@@ -189,16 +190,13 @@ struct DictationTarget {
     }
 
     func focusedField() -> AXUIElement? {
-        guard let responder, let app = currentApp(), let current = Self.elementAttribute(app, kAXFocusedUIElementAttribute),
+        guard let responder, let app = currentApp(), let current = app.element(kAXFocusedUIElementAttribute),
               CFEqual(responder, current), Self.allowsPaste(in: current) else { return nil }
-        let role = Self.attribute(current, kAXRoleAttribute) as? String
-        if Self.attribute(current, kAXIsEditableAttribute) as? Bool == true ||
-            [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) { return current }
-        // 旧版曾尝试替用户选中输入框：
-        // Codex 有时把焦点留在页面本身。只接管当前页面唯一可见且明确为空的编辑器。
-        // 现在只核对当前响应者及其可编辑祖先，由系统决定粘贴位置。
-        guard let parent = Self.elementAttribute(current, kAXEditableAncestorAttribute),
-              Self.allowsPaste(in: parent) else { return nil }
+        if current.bool(kAXIsEditableAttribute) == true || [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(current.string(kAXRoleAttribute)) {
+            return current
+        }
+        // 只核对当前响应者及其可编辑祖先，由系统决定粘贴位置。
+        guard let parent = current.element(kAXEditableAncestorAttribute), Self.allowsPaste(in: parent) else { return nil }
         return parent
     }
 
@@ -206,10 +204,10 @@ struct DictationTarget {
         var node: AXUIElement? = field
         for _ in 0..<32 {
             guard let current = node else { return false }
-            let role = attribute(current, kAXRoleAttribute) as? String
+            let role = current.string(kAXRoleAttribute)
             if role == "AXWebArea" { return true }
             if role == kAXWindowRole || role == kAXApplicationRole { return false }
-            node = elementAttribute(current, kAXParentAttribute)
+            node = current.element(kAXParentAttribute)
         }
         return false
     }
@@ -223,37 +221,19 @@ struct DictationTarget {
         AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString)
     }
 
-    static func isMultiline(_ field: AXUIElement) -> Bool {
-        attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole
-    }
-
-    func hasFocus(_ field: AXUIElement) -> Bool {
-        focusedField().map { CFEqual(field, $0) } == true
-    }
-
-    private static func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
-        guard let value = attribute(element, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
-    }
+    static func isMultiline(_ field: AXUIElement) -> Bool { field.string(kAXRoleAttribute) == kAXTextAreaRole }
+    func hasFocus(_ field: AXUIElement) -> Bool { focusedField().map { CFEqual(field, $0) } == true }
 
     private static func allowsPaste(in focus: AXUIElement?) -> Bool {
         guard let focus else { return true }
-        guard attribute(focus, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-              attribute(focus, kAXEnabledAttribute) as? Bool != false else { return false }
-        let role = attribute(focus, kAXRoleAttribute) as? String
-        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role), attribute(focus, kAXIsEditableAttribute) as? Bool == false { return false }
+        guard focus.string(kAXSubroleAttribute) != kAXSecureTextFieldSubrole, focus.bool(kAXEnabledAttribute) != false else { return false }
+        let role = focus.string(kAXRoleAttribute)
+        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role), focus.bool(kAXIsEditableAttribute) == false { return false }
         return ![kAXButtonRole, kAXCheckBoxRole, kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXRadioButtonRole, kAXTableRole, kAXOutlineRole, kAXListRole].contains(role)
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-    }
-
     struct Position: Equatable {
-        let location: Int
-        let length: Int
-        let count: Int?
+        let location: Int, length: Int, count: Int?
         var emptyParagraph = false
     }
 
@@ -268,15 +248,9 @@ struct DictationTarget {
     }
 
     struct Insertion {
-        let target: DictationTarget
-        let original: String
-        let location: Int
-        let length: Int
-        let after: Position
-        let context: Context
-        let windowTitle: String?
+        let target: DictationTarget, original: String, location: Int, length: Int
+        let after: Position, context: Context, windowTitle: String?
         let confirmedAt = ContinuousClock.now
-
         private var range: CFRange { CFRange(location: location, length: length) }
 
         private func hasOriginal(in field: AXUIElement) -> Bool {
@@ -290,8 +264,8 @@ struct DictationTarget {
         }
 
         var canReplace: Bool {
-            guard target.currentTitle == windowTitle, let field = target.focusedField(), DictationTarget.position(in: field) == after else { return false }
-            return Context(field, after) == context && hasOriginal(in: field)
+            guard let field = target.focusedField() else { return false }
+            return ends(in: field, at: DictationTarget.position(in: field))
         }
 
         func ends(in field: AXUIElement?, at position: Position?) -> Bool {
@@ -300,8 +274,7 @@ struct DictationTarget {
         }
 
         func restoreCaretIfSelected(in field: AXUIElement) {
-            guard target.hasFocus(field),
-                  let selection = DictationTarget.position(in: field), selection.count == after.count,
+            guard target.hasFocus(field), let selection = DictationTarget.position(in: field), selection.count == after.count,
                   selection.location == location, selection.length == range.length, hasOriginal(in: field) else { return }
             _ = select(CFRange(location: after.location, length: after.length), in: field)
         }
@@ -312,8 +285,7 @@ struct DictationTarget {
             // 浏览器在渲染进程应用选区后才更新辅助功能树，此前仍可能读到原光标。
             let deadline = ContinuousClock.now + .milliseconds(400)
             repeat {
-                guard isCurrent(), !Task.isCancelled, target.hasFocus(field),
-                      let selection = DictationTarget.position(in: field) else { break }
+                guard isCurrent(), !Task.isCancelled, target.hasFocus(field), let selection = DictationTarget.position(in: field) else { break }
                 if selection.location == span.location, selection.length == span.length, hasOriginal(in: field) { return true }
                 guard selection == after else { break }
                 try? await Task.sleep(for: .milliseconds(15))
@@ -327,8 +299,7 @@ struct DictationTarget {
         guard let after = Self.position(in: field), after.length == 0 else { return nil }
         let length = prefixLength + text.utf16.count
         let start = (before.emptyParagraph || before.count == before.length) && after.count == length ? 0 : before.location
-        let span = after.location - start - prefixLength
-        let units = text.utf16.count
+        let span = after.location - start - prefixLength, units = text.utf16.count
         guard span == units || (text.contains("\n") && span == units - text.utf16.filter({ $0 == 10 }).count) else { return nil }
         // 段间逗号属于两段的边界，重识别替换只选中本次说出的文字。
         let insertion = Insertion(target: self, original: text, location: start + prefixLength, length: span, after: after, context: Context(field, after), windowTitle: currentTitle)
@@ -336,44 +307,31 @@ struct DictationTarget {
     }
 
     private static func showsPlaceholder(_ field: AXUIElement, at position: Position) -> Bool {
-        // 网页占位提示也会被计入字符数。只有编辑器明确标记为空时才能整段写入。
-        guard position.length == 0, let placeholder = attribute(field, kAXPlaceholderValueAttribute) as? String,
+        guard position.length == 0, let placeholder = field.string(kAXPlaceholderValueAttribute),
               !placeholder.isEmpty, position.count == placeholder.utf16.count else { return false }
-        return attribute(field, kAXValueAttribute) as? String == placeholder
+        return field.string(kAXValueAttribute) == placeholder
     }
 
     static func position(in field: AXUIElement, checkPlaceholder: Bool = false) -> Position? {
-        var selection = attribute(field, kAXSelectedTextRangeAttribute)
-        if selection == nil, let ranges = attribute(field, kAXSelectedTextRangesAttribute) as? [AXValue], ranges.count == 1 {
-            selection = ranges[0]
-        }
+        var selection = field.attr(kAXSelectedTextRangeAttribute)
+        if selection == nil, let ranges = field.attr(kAXSelectedTextRangesAttribute) as? [AXValue], ranges.count == 1 { selection = ranges[0] }
         guard let value = selection, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0, range.location != NSNotFound,
               range.length >= 0, range.length < Int.max - range.location else { return nil }
-        let count = (attribute(field, kAXNumberOfCharactersAttribute) as? Int).flatMap {
-            $0 >= range.location + range.length && $0 != NSNotFound ? $0 : nil
-        }
+        let count = (field.attr(kAXNumberOfCharactersAttribute) as? Int).flatMap { $0 >= range.location + range.length && $0 != NSNotFound ? $0 : nil }
         var position = Position(location: range.location, length: range.length, count: count)
-        if checkPlaceholder, position.count == 1, range.length == 0, range.location == 1 {
-            // Chromium 的范围有时忽略占位符，此时字段中最多只有这一个字符。
-            position.emptyParagraph = attribute(field, kAXValueAttribute) as? String == "\n"
-        }
-        if checkPlaceholder, !position.emptyParagraph {
-            position.emptyParagraph = showsPlaceholder(field, at: position)
+        if checkPlaceholder {
+            position.emptyParagraph = (position.count == 1 && range.length == 0 && range.location == 1 && field.string(kAXValueAttribute) == "\n")
+                || showsPlaceholder(field, at: position)
         }
         return position
-    }
-
-    private static func parameterized(_ field: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyParameterizedAttributeValue(field, name as CFString, parameter, &value) == .success ? value : nil
     }
 
     static func text(in field: AXUIElement, range: CFRange) -> String? {
         var span = range
         guard let value = AXValueCreate(.cfRange, &span) else { return nil }
-        return parameterized(field, kAXStringForRangeParameterizedAttribute, value) as? String
+        return field.param(kAXStringForRangeParameterizedAttribute, value) as? String
     }
 
     private static func matches(_ expected: String, in field: AXUIElement, range: CFRange, count: Int?) -> Bool {
@@ -381,9 +339,8 @@ struct DictationTarget {
         if raw == expected { return true }
         guard expected.contains("\n"), raw == expected.replacingOccurrences(of: "\n", with: ""),
               let count, count <= 16_384, range.location <= count,
-              let value = attribute(field, kAXValueAttribute) as? String, value.utf16.count == count else { return false }
-        let prefix = range.location == 0 ? "" : text(in: field, range: CFRange(location: 0, length: range.location))
-        guard let prefix else { return false }
+              let value = field.string(kAXValueAttribute), value.utf16.count == count,
+              let prefix = range.location == 0 ? "" : text(in: field, range: CFRange(location: 0, length: range.location)) else { return false }
         // Chromium 的富文本范围忽略块间换行；同时核对原位置的前缀与含换行的实际值。
         var rest = value.utf16[...]
         for unit in prefix.utf16 where unit != 10 {
@@ -391,8 +348,7 @@ struct DictationTarget {
             guard rest.first == unit else { return false }
             rest = rest.dropFirst()
         }
-        let leading = expected.utf16.prefix { $0 == 10 }.count
-        let available = rest.prefix { $0 == 10 }.count
+        let leading = expected.utf16.prefix { $0 == 10 }.count, available = rest.prefix { $0 == 10 }.count
         return available >= leading && rest.dropFirst(available).starts(with: expected.utf16.dropFirst(leading))
     }
 
@@ -411,39 +367,32 @@ struct DictationTarget {
                     let separator = Self.text(in: field, range: CFRange(location: offset, length: 1))
                     if separator != "\n" {
                         guard separator == "",
-                              let a = parameterized(field, kAXLineForIndexParameterizedAttribute, NSNumber(value: offset)) as? Int,
-                              let b = parameterized(field, kAXLineForIndexParameterizedAttribute, NSNumber(value: offset + 1)) as? Int,
+                              let a = field.param(kAXLineForIndexParameterizedAttribute, NSNumber(value: offset)) as? Int,
+                              let b = field.param(kAXLineForIndexParameterizedAttribute, NSNumber(value: offset + 1)) as? Int,
                               b == a + 1 else { return raw }
                     }
                     offset += 1
                 }
-                let size = line.utf16.count
-                if size > 0, Self.text(in: field, range: CFRange(location: offset, length: size)) != line { return raw }
-                offset += size
+                if !line.isEmpty, Self.text(in: field, range: CFRange(location: offset, length: line.utf16.count)) != line { return raw }
+                offset += line.utf16.count
             }
             return text
         }
         if exact { return true }
-        if text.contains(where: { $0.isNewline }), after != before, after.count == text.utf16.count,
-           before.emptyParagraph || before.count == before.length {
-            return attribute(field, kAXValueAttribute) as? String == text
-        }
-        return false
+        return text.contains(where: \.isNewline) && after != before && after.count == text.utf16.count
+            && (before.emptyParagraph || before.count == before.length) && field.string(kAXValueAttribute) == text
     }
 
     static func confirms(_ text: String, before: Position, after: Position, changedDuringInput: Bool = false, replacedLength: Int? = nil, read: (CFRange) -> String?) -> Bool {
         guard after != before || before.emptyParagraph || changedDuringInput else { return false }
         let length = text.utf16.count
         guard before.location >= 0, before.location <= Int.max - length else { return false }
-        // 空的网页段落可能有一个占位换行，第一次输入会把它替换掉。
-        // Codex 也会把整段占位提示计入字符数。此时输入后整个字段应当恰好等于听写原文。
         if after.count == length, before.emptyParagraph || before.count == before.length {
             return read(CFRange(location: 0, length: length)) == text
         }
         if let count = before.count, let newCount = after.count {
             let removed = replacedLength ?? before.length
-            guard removed >= 0, count >= removed, count - removed <= Int.max - length,
-                  newCount == count - removed + length else { return false }
+            guard removed >= 0, count >= removed, count - removed <= Int.max - length, newCount == count - removed + length else { return false }
         } else if !changedDuringInput { return false }
         if let count = after.count, before.location + length > count { return false }
         return read(CFRange(location: before.location, length: length)) == text

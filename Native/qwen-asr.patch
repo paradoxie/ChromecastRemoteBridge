@@ -1,15 +1,16 @@
 --- a/qwen_asr.h
 +++ b/qwen_asr.h
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,8 @@
  #include <stdint.h>
  #include <stdio.h>
  #include <pthread.h>
 +#include "qwen_asr_tokenizer.h"
++#include "DictationGPU.h"
  
  /* ========================================================================
   * Constants
-@@ -74,13 +75,13 @@
-
+@@ -74,13 +76,13 @@
+ 
  typedef struct {
      /* Self-attention (ALL have biases) - pre-converted to f32 */
 -    float *wq_weight;          /* [d_model, d_model] */
@@ -24,11 +25,11 @@
 -    float *wo_weight;          /* [d_model, d_model] */
 +    const uint8_t *wo_weight;  /* [d_model, d_model] */
      float *wo_bias;            /* [d_model] */
-
+ 
      /* Pre-attention LayerNorm (with bias) */
-@@ -88,9 +89,9 @@
+@@ -88,9 +90,9 @@
      float *attn_norm_bias;     /* [d_model] */
-
+ 
      /* FFN: GELU(fc1(x)) -> fc2 (ALL have biases) - pre-converted to f32 */
 -    float *fc1_weight;         /* [ffn_dim, d_model] */
 +    const uint8_t *fc1_weight; /* [ffn_dim, d_model] */
@@ -36,17 +37,29 @@
 -    float *fc2_weight;         /* [d_model, ffn_dim] */
 +    const uint8_t *fc2_weight; /* [d_model, ffn_dim] */
      float *fc2_bias;           /* [d_model] */
-
+ 
      /* Pre-FFN LayerNorm (with bias) */
-@@ -203,6 +204,7 @@
+@@ -155,6 +157,8 @@
+ typedef struct {
+     /* Token embeddings (tied with lm_head) */
+     uint16_t *tok_embeddings_bf16; /* [vocab_size, hidden] */
++    void *dictation_gpu;
++    int dictation_gpu_failed;
+ 
+     /* Transformer layers */
+     qwen_dec_layer_t layers[QWEN_MAX_DEC_LAYERS];
+@@ -203,6 +207,10 @@
      float *pref_attn_out, *pref_proj_out, *pref_ffn_out;
      float *pref_gate, *pref_gate_up;
      int pref_seq_cap;
 +    size_t pref_bytes;
-
++    float *dictation_conv_chunks[24];
++    int dictation_draft[24], dictation_draft_count;
++    uint64_t dictation_audio_prefix;
+ 
      /* Cached RoPE tables for decoder positions */
      float *rope_cache_cos, *rope_cache_sin;   /* [pos, head_dim] */
-@@ -242,8 +244,17 @@
+@@ -242,8 +250,17 @@
      double perf_audio_ms;          /* input audio duration in milliseconds */
      double perf_encode_ms;         /* mel + encoder time in milliseconds */
      double perf_decode_ms;         /* decoder prefill + decode time in milliseconds */
@@ -64,7 +77,7 @@
  /* ========================================================================
   * Live Audio (incremental stdin streaming)
   * ======================================================================== */
-@@ -290,6 +301,7 @@
+@@ -290,6 +307,7 @@
  
  /* Transcribe from raw audio samples (mono float32, 16kHz) */
  char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples);
@@ -111,7 +124,18 @@
      if (len == 0 || len + 1 > out_cap) return -1;
  
      out[0] = (char)toupper((unsigned char)language[0]);
-@@ -258,6 +271,7 @@
+@@ -230,7 +243,9 @@
+ 
+     /* Load decoder weights */
+     if (qwen_verbose >= 1) fprintf(stderr, "Loading decoder weights...\n");
+-    if (qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
++    if (ms->num_shards == 1 && ms->shards[0]->compact && ctx->config.dec_hidden == 2048 && bridge_gpu_library())
++        ctx->decoder.dictation_gpu = bridge_gpu_library()->open(model_dir);
++    if (!ctx->decoder.dictation_gpu && qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
+         fprintf(stderr, "qwen_load: failed to load decoder\n");
+         qwen_free(ctx);
+         return NULL;
+@@ -258,6 +273,7 @@
      ctx->past_text_conditioning = 0;
      ctx->skip_silence = 0;
  
@@ -119,14 +143,14 @@
      if (qwen_verbose >= 1) fprintf(stderr, "Model loaded.\n");
      return ctx;
  }
-@@ -281,38 +295,44 @@
+@@ -281,38 +297,44 @@
      FREE0(ctx->encoder.conv1_weight); FREE0(ctx->encoder.conv1_bias);
      FREE0(ctx->encoder.conv2_weight); FREE0(ctx->encoder.conv2_bias);
      FREE0(ctx->encoder.conv3_weight); FREE0(ctx->encoder.conv3_bias);
 -    FREE0(ctx->encoder.conv_out_weight);
 +    size_t enc_row = (size_t)ctx->config.enc_d_model * sizeof(float);
 +    bridge_unmap_buffer(ctx->encoder.conv_out_weight, enc_row * ctx->config.enc_conv_proj_dim);
-
+ 
      /* Encoder layers (weights are pre-converted f32, all allocated) */
 +    /* On this backend the six matrices borrow their checkpoint pages; only the vectors are owned. */
      for (int i = 0; i < ctx->config.enc_layers; i++) {
@@ -152,7 +176,7 @@
 +    bridge_unmap_buffer(ctx->encoder.proj1_weight, enc_row * ctx->config.enc_d_model);
 +    bridge_unmap_buffer(ctx->encoder.proj2_weight, enc_row * ctx->config.enc_output_dim);
 +    FREE0(ctx->encoder.proj1_bias); FREE0(ctx->encoder.proj2_bias);
-
+ 
      /* Decoder layers */
      for (int i = 0; i < ctx->config.dec_layers; i++) {
          qwen_dec_layer_t *l = &ctx->decoder.layers[i];
@@ -163,9 +187,9 @@
 +                            2 * (size_t)ctx->config.dec_intermediate * ctx->config.dec_hidden * sizeof(uint16_t));
      }
      FREE0(ctx->decoder.norm);
-
+ 
      #undef FREE0
-
+ 
      /* KV cache */
 -    free(ctx->kv_cache_k);
 -    free(ctx->kv_cache_v);
@@ -173,48 +197,151 @@
 +                      ctx->config.dec_kv_heads * ctx->config.dec_head_dim * sizeof(float);
 +    bridge_unmap_buffer(ctx->kv_cache_k, kv_bytes);
 +    bridge_unmap_buffer(ctx->kv_cache_v, kv_bytes);
-
+ 
      /* Persistent decoder buffers */
      free(ctx->dec_x); free(ctx->dec_x_norm);
-@@ -322,14 +342,13 @@
+@@ -322,15 +344,17 @@
      free(ctx->dec_rope_cos); free(ctx->dec_rope_sin);
-
+ 
      /* Persistent decoder prefill buffers */
 -    free(ctx->pref_x); free(ctx->pref_x_norm);
 -    free(ctx->pref_q); free(ctx->pref_k); free(ctx->pref_v);
 -    free(ctx->pref_attn_out); free(ctx->pref_proj_out); free(ctx->pref_ffn_out);
 -    free(ctx->pref_gate); free(ctx->pref_gate_up);
 +    bridge_unmap_buffer(ctx->pref_x, ctx->pref_bytes);
-
+ 
      /* Decoder RoPE caches */
      free(ctx->rope_cache_cos); free(ctx->rope_cache_sin);
      free(ctx->rope_inv_freq);
-+
+ 
 +    qwen_tokenizer_free(ctx->dictation_tokenizer);
-
++    if (ctx->decoder.dictation_gpu) bridge_gpu_library()->close(ctx->decoder.dictation_gpu);
++    for (size_t i = 0; i < sizeof(ctx->dictation_conv_chunks) / sizeof(ctx->dictation_conv_chunks[0]); i++)
++        free(ctx->dictation_conv_chunks[i]);
++
      /* Prompt/language options */
      free(ctx->prompt);
-@@ -343,6 +362,7 @@
+     free(ctx->force_language);
+@@ -343,6 +367,7 @@
      }
-
+ 
      free(ctx);
 +    bridge_release_bf16_buffers();
  }
-
+ 
  /* ========================================================================
-@@ -726,6 +746,11 @@
+@@ -379,6 +404,11 @@
+         uint32_t f32_bits = ((uint32_t)src[i]) << 16;
+         memcpy(&dst[i], &f32_bits, sizeof(float));
+     }
++}
++
++static void dictation_embed(float *dst, const qwen_decoder_t *decoder, int token_id, int dim) {
++    if (decoder->dictation_gpu) bridge_gpu_library()->embedding(decoder->dictation_gpu, dst, token_id);
++    else tok_embed_bf16_to_f32(dst, decoder->tok_embeddings_bf16, token_id, dim);
+ }
+ 
+ static double get_time_ms(void) {
+@@ -661,24 +691,21 @@
+     /* Embed prefix head: <|im_start|>system\n */
+     int off = 0;
+     for (int i = 0; i < PREFIX_HEAD_LEN; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + off * dim, &ctx->decoder,
+                               PROMPT_PREFIX_HEAD[i], dim);
+         off++;
+     }
+ 
+     /* Embed optional prompt text (system content) */
+     for (int i = 0; i < ctx->n_prompt_tokens; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + off * dim, &ctx->decoder,
+                               ctx->prompt_tokens[i], dim);
+         off++;
+     }
+ 
+     /* Embed prefix tail: <|im_end|>\n<|im_start|>user\n<|audio_start|> */
+     for (int i = 0; i < PREFIX_TAIL_LEN; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + off * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + off * dim, &ctx->decoder,
+                               PROMPT_PREFIX_TAIL[i], dim);
+         off++;
+     }
+@@ -694,15 +721,13 @@
+     /* Embed suffix base: <|audio_end|><|im_end|>\n<|im_start|>assistant\n */
+     int suffix_off = prefix_len + enc_seq_len;
+     for (int i = 0; i < SUFFIX_BASE_LEN; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + (suffix_off + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + (suffix_off + i) * dim, &ctx->decoder,
+                               PROMPT_SUFFIX_BASE[i], dim);
+     }
+ 
+     /* Optional forced-language suffix: "language X" + <asr_text> */
+     for (int i = 0; i < ctx->n_force_prompt_tokens; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim, &ctx->decoder,
+                               ctx->force_prompt_tokens[i], dim);
+     }
+ 
+@@ -711,13 +736,11 @@
+      * restarts from a new ASR span instead of terminating immediately. */
+     int past_off = suffix_off + suffix_len;
+     for (int i = 0; i < n_past_tokens; i++) {
+-        tok_embed_bf16_to_f32(input_embeds + (past_off + i) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + (past_off + i) * dim, &ctx->decoder,
+                               past_tokens[i], dim);
+     }
+     if (n_past_tokens > 0) {
+-        tok_embed_bf16_to_f32(input_embeds + (past_off + n_past_tokens) * dim,
+-                              ctx->decoder.tok_embeddings_bf16,
++        dictation_embed(input_embeds + (past_off + n_past_tokens) * dim, &ctx->decoder,
+                               QWEN_TOKEN_ASR_TEXT, dim);
+     }
+ 
+@@ -725,11 +748,33 @@
+     t0 = get_time_ms();
      ctx->kv_cache_len = 0; /* Reset KV cache for this segment */
      int prefill_len = total_seq - 1; /* prefill all but last */
-     qwen_decoder_prefill(ctx, input_embeds, prefill_len);
-+    if (ctx->kv_cache_len != prefill_len || bridge_preview_cancelled(ctx)) {
-+        free(input_embeds);
-+        free(tmp_embed);
-+        return NULL;
-+    }
+-    qwen_decoder_prefill(ctx, input_embeds, prefill_len);
++    int predictions[25], verified = 0, token;
++    int batch = ctx->decoder.dictation_gpu && !ctx->dictation_words && !n_past_tokens && !ctx->n_prompt_tokens;
++    if (batch) {
++        int length = ctx->dictation_draft_count;
++        if (bridge_gpu_library()->verify(ctx->decoder.dictation_gpu, input_embeds, total_seq,
++                                         ctx->dictation_draft, length, predictions) < 0) {
++            ctx->decoder.dictation_gpu_failed = 1;
++            free(input_embeds); free(tmp_embed);
++            return NULL;
++        }
++        /* Every proposed token is scored against the current complete audio.
++         * The first disagreement invalidates the entire remaining draft. */
++        while (verified < length && predictions[verified] == ctx->dictation_draft[verified]) verified++;
++        ctx->kv_cache_len = total_seq + verified;
++        token = predictions[0];
++    } else {
++        qwen_decoder_prefill(ctx, input_embeds, prefill_len);
++        if (ctx->kv_cache_len != prefill_len || bridge_preview_cancelled(ctx)) {
++            free(input_embeds);
++            free(tmp_embed);
++            return NULL;
++        }
  
      /* First token from last prefill position */
-     float *last_embed = input_embeds + (size_t)prefill_len * dim;
-@@ -738,7 +763,8 @@
+-    float *last_embed = input_embeds + (size_t)prefill_len * dim;
+-    int token = qwen_decoder_forward(ctx, last_embed);
++        float *last_embed = input_embeds + (size_t)prefill_len * dim;
++        token = qwen_decoder_forward(ctx, last_embed);
++    }
+     free(input_embeds);
+ 
+     double prefill_ms = get_time_ms() - t0;
+@@ -738,8 +783,10 @@
  
      /* ---- Autoregressive decode ---- */
      t0 = get_time_ms();
@@ -222,9 +349,11 @@
 +    int history[2048];
 +    int max_tokens = sizeof(history) / sizeof(*history);
      int n_generated = 0;
++    int next_draft[24], next_count = 0;
      /* If language is forced, <asr_text> is already part of prompt suffix. */
      int past_asr_text = (ctx->n_force_prompt_tokens > 0 || n_past_tokens > 0) ? 1 : 0;
-@@ -749,6 +775,11 @@
+ 
+@@ -749,15 +796,25 @@
      text[0] = '\0';
  
      while (n_generated < max_tokens) {
@@ -236,18 +365,40 @@
          n_generated++;
  
          /* Check EOS */
-@@ -758,6 +789,10 @@
+         if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
++        if (batch && next_count < 24) next_draft[next_count++] = token;
+ 
+         /* Track <asr_text> marker */
          if (token == QWEN_TOKEN_ASR_TEXT) {
              past_asr_text = 1;
          } else if (past_asr_text) {
-+            if (ctx->dictation_words && ctx->dec_x) {
++            if (ctx->dictation_words && (ctx->dec_x || ctx->decoder.dictation_gpu)) {
 +                token = dictation_choose_token(ctx, tokenizer, token, history, n_text_tokens, tmp_embed);
 +                history[n_text_tokens] = token;
 +            }
              /* Decode and emit this text token */
              const char *piece = qwen_tokenizer_decode(tokenizer, token);
              size_t piece_len = strlen(piece);
-@@ -790,9 +825,9 @@
+@@ -776,9 +833,16 @@
+         }
+ 
+         /* Embed and generate next token */
+-        tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
+-        token = qwen_decoder_forward(ctx, tmp_embed);
++        if (n_generated <= verified) token = predictions[n_generated];
++        else {
++            dictation_embed(tmp_embed, &ctx->decoder, token, dim);
++            token = qwen_decoder_forward(ctx, tmp_embed);
++        }
+     }
++    if (batch && !ctx->decoder.dictation_gpu_failed) {
++        memcpy(ctx->dictation_draft, next_draft, (size_t)next_count * sizeof(int));
++        ctx->dictation_draft_count = next_count;
++    }
+ 
+     double decode_ms = get_time_ms() - t0;
+     if (qwen_verbose >= 2)
+@@ -790,9 +854,9 @@
  
      /* Trim whitespace */
      size_t rlen = strlen(text);
@@ -259,7 +410,7 @@
      if (start != text) memmove(text, start, strlen(start) + 1);
  
      ctx->perf_total_ms += get_time_ms() - seg_t0;
-@@ -831,8 +866,8 @@
+@@ -831,8 +895,8 @@
  
  static int should_insert_boundary_space(int prev_ch, int next_ch) {
      if (prev_ch <= 0 || next_ch <= 0) return 0;
@@ -270,7 +421,7 @@
      if (ispunct((unsigned char)next_ch)) return 0;
      return 1;
  }
-@@ -852,7 +887,7 @@
+@@ -852,7 +916,7 @@
          st->saw_first_piece = 1;
          if (st->maybe_prepend_space) {
              unsigned char c0 = (unsigned char)piece[0];
@@ -279,11 +430,23 @@
                  st->downstream_cb(" ", st->downstream_userdata);
              }
          }
-@@ -861,12 +896,14 @@
+@@ -860,13 +924,25 @@
+     st->downstream_cb(piece, st->downstream_userdata);
  }
  
- char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
+-char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
++static char *dictation_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
 +    if (bridge_preview_cancelled(ctx)) return NULL;
++    if (ctx->decoder.dictation_gpu) {
++        uint64_t prefix = 14695981039346656037ULL;
++        for (int i = 0; i < n_samples && i < 6400; i += 17) {
++            uint32_t bits;
++            memcpy(&bits, samples + i, sizeof(bits));
++            prefix = (prefix ^ bits) * 1099511628211ULL;
++        }
++        if (ctx->dictation_audio_prefix != prefix) ctx->dictation_draft_count = 0;
++        ctx->dictation_audio_prefix = prefix;
++    }
      ctx->perf_total_ms = 0;
      ctx->perf_text_tokens = 0;
      ctx->perf_audio_ms = 1000.0 * (double)n_samples / (double)QWEN_SAMPLE_RATE;
@@ -294,7 +457,7 @@
      const float *audio_samples = samples;
      int audio_n_samples = n_samples;
      float *compacted_samples = NULL;
-@@ -883,20 +920,23 @@
+@@ -883,20 +959,23 @@
          }
      }
  
@@ -322,7 +485,7 @@
          free(compacted_samples);
          return NULL;
      }
-@@ -912,7 +952,6 @@
+@@ -912,7 +991,6 @@
      /* No splitting if segment_sec is 0 or audio fits in one segment */
      if (ctx->segment_sec <= 0 || audio_n_samples <= target_samples + margin_samples) {
          char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, NULL);
@@ -330,7 +493,7 @@
          free(compacted_samples);
          return text;
      }
-@@ -993,7 +1032,7 @@
+@@ -993,7 +1071,7 @@
              emit_state.downstream_cb = saved_cb;
              emit_state.downstream_userdata = saved_cb_userdata;
              emit_state.maybe_prepend_space =
@@ -339,7 +502,7 @@
              emit_state.saw_first_piece = 0;
              ctx->token_cb = segment_emit_cb;
              ctx->token_cb_userdata = &emit_state;
-@@ -1040,7 +1079,7 @@
+@@ -1040,7 +1118,7 @@
  
          int cut_pos = 0;
          if (do_boundary_cleanup) {
@@ -348,7 +511,7 @@
          }
          if (seg_text[cut_pos] == '\0') {
              free(seg_text);
-@@ -1069,7 +1108,6 @@
+@@ -1069,12 +1147,24 @@
  
      ctx->token_cb = saved_cb;
      ctx->token_cb_userdata = saved_cb_userdata;
@@ -356,87 +519,29 @@
      free(compacted_samples);
      return result;
  }
-@@ -1365,15 +1403,12 @@
-     }
  
-     /* Load tokenizer */
--    char vocab_path[1024];
--    snprintf(vocab_path, sizeof(vocab_path), "%s/vocab.json", ctx->model_dir);
--    qwen_tokenizer_t *tokenizer = qwen_tokenizer_load(vocab_path);
-+    qwen_tokenizer_t *tokenizer = dictation_tokenizer(ctx);
-     if (!tokenizer) {
-         free(compacted_samples);
-         return NULL;
-     }
-     if (prepare_prompt_tokens(ctx, tokenizer) != 0) {
--        qwen_tokenizer_free(tokenizer);
-         free(compacted_samples);
-         return NULL;
-     }
-@@ -1387,13 +1422,11 @@
-             fprintf(stderr, "Streaming: no token callback, using direct final refinement\n");
-         }
-         if (audio_n_samples > INT_MAX) {
--            qwen_tokenizer_free(tokenizer);
-             free(compacted_samples);
-             return NULL;
-         }
-         char *text = transcribe_segment(ctx, audio_samples, (int)audio_n_samples,
-                                         tokenizer, NULL, 0, NULL);
--        qwen_tokenizer_free(tokenizer);
-         free(compacted_samples);
-         return text;
-     }
-@@ -1420,7 +1453,6 @@
-         free(stable_text_tokens);
-         free(emitted_text_tokens);
-         free(result);
--        qwen_tokenizer_free(tokenizer);
-         free(compacted_samples);
-         return NULL;
-     }
-@@ -1433,7 +1465,6 @@
-         free(stable_text_tokens);
-         free(emitted_text_tokens);
-         free(result);
--        qwen_tokenizer_free(tokenizer);
-         free(compacted_samples);
-         return NULL;
-     }
-@@ -1789,6 +1820,10 @@
-             qwen_decoder_prefill(ctx,
-                                  input_embeds + (size_t)reused_prefill * dim,
-                                  delta_prefill);
-+            if (ctx->kv_cache_len != prefill_len) {
-+                free(input_embeds);
-+                break;
-+            }
-         }
-         prefill_total_tokens += prefill_len;
-         prefill_reused_tokens += reused_prefill;
-@@ -2159,15 +2194,14 @@
-     free(raw_tokens);
-     free(stable_text_tokens);
-     free(emitted_text_tokens);
--    qwen_tokenizer_free(tokenizer);
-     free(compacted_samples);
-     free(local_samples);
- 
-     /* Trim whitespace */
-     size_t rlen = strlen(result);
--    while (rlen > 0 && isspace((unsigned char)result[rlen - 1])) result[--rlen] = '\0';
-+    while (rlen > 0 && bridge_ascii_space((unsigned char)result[rlen - 1])) result[--rlen] = '\0';
-     char *start = result;
--    while (*start && isspace((unsigned char)*start)) start++;
-+    while (*start && bridge_ascii_space((unsigned char)*start)) start++;
-     if (start != result) memmove(result, start, strlen(start) + 1);
- 
-     return result;
+ /* Encode one audio span into encoder tokens. Caller owns out_enc_output. */
++char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
++    if (!ctx || (ctx->decoder.dictation_gpu_failed && !ctx->decoder.dictation_gpu)) return NULL;
++    char *text = dictation_transcribe_audio(ctx, samples, n_samples);
++    if (!ctx->decoder.dictation_gpu_failed) return text;
++    free(text);
++    bridge_gpu_library()->close(ctx->decoder.dictation_gpu);
++    ctx->decoder.dictation_gpu = NULL;
++    ctx->kv_cache_len = 0;
++    if (qwen_decoder_load(&ctx->decoder, ctx->safetensors, &ctx->config) != 0) return NULL;
++    ctx->decoder.dictation_gpu_failed = 0;
++    return bridge_preview_cancelled(ctx) ? NULL : dictation_transcribe_audio(ctx, samples, n_samples);
++}
++
+ static int stream_encode_span(qwen_ctx_t *ctx, const float *samples, int n_samples,
+                               float **out_enc_output, int *out_seq_len) {
+     *out_enc_output = NULL;
 --- a/qwen_asr_encoder.c
 +++ b/qwen_asr_encoder.c
 @@ -14,6 +14,7 @@
   */
-
+ 
  #include "qwen_asr.h"
 +#include "DictationModelMemory.h"
  #include "qwen_asr_kernels.h"
@@ -445,7 +550,7 @@
 @@ -37,31 +38,25 @@
      return safetensors_get_f32(sf, t);
  }
-
+ 
 -/* Load bf16 weight and convert to f32 at load time.
 - * Encoder always processes batches, so pre-converting avoids
 - * repeated scratch-buffer conversion during forward pass. */
@@ -487,22 +592,22 @@
 +    if (out) bridge_bf16_to_f32(out, weight, n);
 +    return out;
  }
-
+ 
  int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
 @@ -86,29 +81,30 @@
-
+ 
      /* Conv output projection (bf16, no bias) */
      snprintf(name, sizeof(name), "%sconv_out.weight", ENC_PREFIX);
 -    enc->conv_out_weight = load_bf16_as_f32(ms, name);
 +    enc->conv_out_weight = load_bf16_as_f32(ms, name, cfg->enc_d_model, cfg->enc_conv_proj_dim);
      if (!enc->conv_out_weight) return -1;
-
+ 
      /* Transformer layers */
 +    const int dim = cfg->enc_d_model, ffn = cfg->enc_ffn_dim;
      for (int i = 0; i < cfg->enc_layers; i++) {
          qwen_enc_layer_t *l = &enc->layers[i];
          const char *lp = ENC_PREFIX "layers";
-
+ 
          /* Attention weights (bf16) and biases (f32) */
          snprintf(name, sizeof(name), "%s.%d.self_attn.q_proj.weight", lp, i);
 -        l->wq_weight = load_bf16_as_f32(ms, name);
@@ -524,9 +629,9 @@
 +        l->wo_weight = mapped_layer_weight(ms, name, dim, dim);
          snprintf(name, sizeof(name), "%s.%d.self_attn.out_proj.bias", lp, i);
          l->wo_bias = load_f32(ms, name);
-
+ 
 @@ -120,11 +116,11 @@
-
+ 
          /* FFN weights (bf16) and biases (f32) */
          snprintf(name, sizeof(name), "%s.%d.fc1.weight", lp, i);
 -        l->fc1_weight = load_bf16_as_f32(ms, name);
@@ -538,10 +643,10 @@
 +        l->fc2_weight = mapped_layer_weight(ms, name, dim, ffn);
          snprintf(name, sizeof(name), "%s.%d.fc2.bias", lp, i);
          l->fc2_bias = load_f32(ms, name);
-
+ 
 @@ -135,7 +131,7 @@
          l->ffn_norm_bias = load_f32(ms, name);
-
+ 
          if (!l->wq_weight || !l->wk_weight ||
 -            !l->wv_weight || !l->wo_weight) {
 +            !l->wv_weight || !l->wo_weight || !l->fc1_weight || !l->fc2_weight) {
@@ -549,7 +654,7 @@
              return -1;
          }
 @@ -150,11 +146,11 @@
-
+ 
      /* Projection layers */
      snprintf(name, sizeof(name), "%sproj1.weight", ENC_PREFIX);
 -    enc->proj1_weight = load_bf16_as_f32(ms, name);
@@ -561,7 +666,7 @@
 +    enc->proj2_weight = load_bf16_as_f32(ms, name, cfg->enc_output_dim, dim);
      snprintf(name, sizeof(name), "%sproj2.bias", ENC_PREFIX);
      enc->proj2_bias = load_f32(ms, name);
-
+ 
 @@ -173,6 +169,11 @@
                               int *out_seq_len) {
      const qwen_config_t *cfg = &ctx->config;
@@ -571,7 +676,7 @@
 +        *out_seq_len = 0;
 +        return NULL;
 +    }
-
+ 
      int d_model = cfg->enc_d_model;
      int n_heads = cfg->enc_heads;
 @@ -220,6 +221,7 @@
@@ -582,7 +687,35 @@
          int start = c * chunk_size;
          int end = start + chunk_size;
          if (end > mel_frames) end = mel_frames;
-@@ -309,19 +311,21 @@
+@@ -231,6 +233,19 @@
+             memcpy(chunk_mel + m * chunk_w, mel + m * mel_frames + start,
+                    chunk_w * sizeof(float));
+         }
++        /* Later speech can change normalization or noise reduction in earlier frames.
++         * Reuse only a complete chunk whose actual post-processing input matches exactly. */
++        float **slot = c < 24 && chunk_w == chunk_size ? &ctx->dictation_conv_chunks[c] : NULL;
++        size_t mel_bytes = (size_t)128 * chunk_w * sizeof(float);
++        size_t projected_bytes = (size_t)tokens_per_chunk * d_model * sizeof(float);
++        if (slot && *slot && !memcmp(*slot, chunk_mel, mel_bytes)) {
++            memcpy(x + (size_t)token_offset * d_model, (char *)*slot + mel_bytes, projected_bytes);
++            free(chunk_mel);
++            token_offset += tokens_per_chunk;
++            continue;
++        }
++        if (slot && !*slot) *slot = malloc(mel_bytes + projected_bytes);
++        if (slot && *slot) memcpy(*slot, chunk_mel, mel_bytes);
+ 
+         /* Conv2D layer 1: [1, 128, chunk_w] -> [480, 64, w1] */
+         int h1 = (128 + 2 - 3) / 2 + 1; /* 64 */
+@@ -283,6 +298,7 @@
+         qwen_sinusoidal_pe(pe, w3, d_model);
+         qwen_add_inplace(projected, pe, w3 * d_model);
+         free(pe);
++        if (slot && *slot) memcpy((char *)*slot + mel_bytes, projected, projected_bytes);
+ 
+         token_offset += w3;
+     }
+@@ -309,19 +325,21 @@
      float *ffn_out = (float *)malloc(total_tokens * d_model * sizeof(float));
  
      float scale = 1.0f / sqrtf((float)head_dim);
@@ -595,7 +728,7 @@
          /* ---- Self-attention ---- */
          qwen_layer_norm(x_norm, x, l->attn_norm_weight, l->attn_norm_bias,
                          total_tokens, d_model, 1e-5f);
-
+ 
 -        qwen_linear(q, x_norm, l->wq_weight, l->wq_bias,
 +        bridge_linear_mapped(q, x_norm, l->wq_weight, l->wq_bias,
                       total_tokens, d_model, d_model);
@@ -605,20 +738,20 @@
 -        qwen_linear(v, x_norm, l->wv_weight, l->wv_bias,
 +        bridge_linear_mapped(v, x_norm, l->wv_weight, l->wv_bias,
                       total_tokens, d_model, d_model);
-
+ 
          qwen_bidirectional_attention(attn_out, q, k, v,
-@@ -329,7 +333,7 @@
+@@ -329,7 +347,7 @@
                                        window_starts, n_windows);
-
+ 
          /* Output projection + residual */
 -        qwen_linear(proj_out, attn_out, l->wo_weight, l->wo_bias,
 +        bridge_linear_mapped(proj_out, attn_out, l->wo_weight, l->wo_bias,
                       total_tokens, d_model, d_model);
          qwen_add_inplace(x, proj_out, total_tokens * d_model);
-
-@@ -338,10 +342,10 @@
+ 
+@@ -338,10 +356,10 @@
                          total_tokens, d_model, 1e-5f);
-
+ 
          /* GELU FFN: fc1 -> GELU -> fc2 */
 -        qwen_linear(ffn_mid, x_norm, l->fc1_weight, l->fc1_bias,
 +        bridge_linear_mapped(ffn_mid, x_norm, l->fc1_weight, l->fc1_bias,
@@ -628,8 +761,8 @@
 +        bridge_linear_mapped(ffn_out, ffn_mid, l->fc2_weight, l->fc2_bias,
                       total_tokens, ffn_dim, d_model);
          qwen_add_inplace(x, ffn_out, total_tokens * d_model);
-
-@@ -357,18 +361,19 @@
+ 
+@@ -357,18 +375,19 @@
                   total_tokens, d_model, d_model);
      qwen_gelu(proj_mid, total_tokens * d_model);
  
@@ -655,7 +788,7 @@
 +++ b/qwen_asr_decoder.c
 @@ -11,12 +11,14 @@
   */
-
+ 
  #include "qwen_asr.h"
 +#include "DictationModelMemory.h"
  #include "qwen_asr_kernels.h"
@@ -665,7 +798,7 @@
  #include <string.h>
  #include <math.h>
 +#include <limits.h>
-
+ 
  /* ========================================================================
   * Weight Loading
 @@ -39,7 +41,7 @@
@@ -717,11 +850,11 @@
 -    if (!ctx->kv_cache_k || !ctx->kv_cache_v) return -1;
      return 0;
  }
-
+ 
 @@ -144,9 +157,13 @@
      size_t old_stride = (size_t)ctx->kv_cache_max * kv_dim;
      size_t total = (size_t)ctx->config.dec_layers * new_stride * sizeof(float);
-
+ 
 -    float *new_k = (float *)calloc(1, total);
 -    float *new_v = (float *)calloc(1, total);
 -    if (!new_k || !new_v) { free(new_k); free(new_v); return -1; }
@@ -732,13 +865,13 @@
 +        bridge_unmap_buffer(new_v, total);
 +        return -1;
 +    }
-
+ 
      size_t copy = (size_t)ctx->kv_cache_len * kv_dim * sizeof(float);
      for (int l = 0; l < ctx->config.dec_layers; l++) {
 @@ -154,8 +171,9 @@
          memcpy(new_v + l * new_stride, ctx->kv_cache_v + l * old_stride, copy);
      }
-
+ 
 -    free(ctx->kv_cache_k);
 -    free(ctx->kv_cache_v);
 +    size_t old_bytes = (size_t)ctx->config.dec_layers * old_stride * sizeof(float);
@@ -748,9 +881,9 @@
      ctx->kv_cache_v = new_v;
      ctx->kv_cache_max = new_max;
 @@ -181,29 +199,27 @@
-
+ 
      if (seq_len <= ctx->pref_seq_cap) return 0;
-
+ 
 -    int new_cap = ctx->pref_seq_cap > 0 ? ctx->pref_seq_cap : 64;
 -    while (new_cap < seq_len) new_cap *= 2;
 -
@@ -797,8 +930,21 @@
 +    ctx->pref_seq_cap = (int)cap;
      return 0;
  }
-
-@@ -305,6 +321,7 @@
+ 
+@@ -263,6 +279,12 @@
+  * ======================================================================== */
+ 
+ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_len) {
++    if (ctx->decoder.dictation_gpu) {
++        if (bridge_gpu_library()->forward(ctx->decoder.dictation_gpu, input_embeds, seq_len, ctx->kv_cache_len, 0) < 0)
++            ctx->decoder.dictation_gpu_failed = 1;
++        else ctx->kv_cache_len += seq_len;
++        return;
++    }
+     qwen_decoder_t *dec = &ctx->decoder;
+     const qwen_config_t *cfg = &ctx->config;
+     int dim = cfg->dec_hidden;
+@@ -305,6 +327,7 @@
      float scale = 1.0f / sqrtf((float)head_dim);
  
      for (int layer = 0; layer < cfg->dec_layers; layer++) {
@@ -806,6 +952,19 @@
          qwen_dec_layer_t *l = &dec->layers[layer];
  
          /* Input RMSNorm */
+@@ -389,6 +412,12 @@
+ }
+ 
+ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
++    if (ctx->decoder.dictation_gpu) {
++        int token = bridge_gpu_library()->forward(ctx->decoder.dictation_gpu, input_embed, 1, ctx->kv_cache_len, 1);
++        if (token < 0) { ctx->decoder.dictation_gpu_failed = 1; return QWEN_TOKEN_IM_END; }
++        ctx->kv_cache_len++;
++        return token;
++    }
+     qwen_decoder_t *dec = &ctx->decoder;
+     const qwen_config_t *cfg = &ctx->config;
+     int dim = cfg->dec_hidden;
 --- a/qwen_asr_safetensors.h
 +++ b/qwen_asr_safetensors.h
 @@ -9,7 +9,7 @@
@@ -847,7 +1006,7 @@
 +++ b/qwen_asr_safetensors.c
 @@ -4,6 +4,7 @@
   */
-
+ 
  #include "qwen_asr_safetensors.h"
 +#include "DictationModelMemory.h"
  #include <stdio.h>
@@ -908,7 +1067,7 @@
 @@ -11,6 +11,12 @@
  #include <stddef.h>
  #include <stdint.h>
-
+ 
 +int bridge_reserve_workspace(size_t floats);
 +void bridge_bf16_to_f32(float *dst, const void *src, size_t n);
 +void bridge_release_bf16_buffers(void);
@@ -922,7 +1081,7 @@
 +++ b/qwen_asr_kernels.c
 @@ -4,6 +4,10 @@
   */
-
+ 
  #include "qwen_asr_kernels.h"
 +#include "DictationModelMemory.h"
 +#ifdef __ARM_NEON
@@ -933,7 +1092,7 @@
  #include <string.h>
 @@ -229,25 +233,68 @@
  }
-
+ 
  /* Convert bf16 buffer to f32 buffer */
 -static void bf16_to_f32_buf(float *dst, const uint16_t *src, size_t n) {
 -    uint32_t *d = (uint32_t *)(void *)dst;
@@ -966,7 +1125,7 @@
 +        memcpy(dst + i, &wide, sizeof(wide));
 +    }
  }
-
+ 
 +void bridge_bf16_to_f32(float *dst, const void *src, size_t n) {
 +    bridge_bf16_copy_t copy = { dst, src, n };
 +    parallel_for(bridge_widen_part, &copy);
@@ -975,7 +1134,7 @@
  /* Reusable scratch buffer for bf16->f32 conversion */
  static float *bf16_scratch = NULL;
  static size_t bf16_scratch_cap = 0;
-
+ 
  static float *bf16_get_scratch(size_t n) {
      if (n > bf16_scratch_cap) {
 -        free(bf16_scratch);
@@ -990,7 +1149,7 @@
      }
      return bf16_scratch;
  }
-
+ 
 +int bridge_reserve_workspace(size_t floats) {
 +    return bf16_get_scratch(floats) != NULL;
 +}
@@ -1010,7 +1169,7 @@
 @@ -261,6 +308,17 @@
  static size_t bf16_cache_limit_bytes = 0;
  static int bf16_cache_limit_init = 0;
-
+ 
 +void bridge_release_bf16_buffers(void) {
 +    bridge_unmap_buffer(bf16_scratch, bf16_scratch_cap * sizeof(float));
 +    bf16_scratch = NULL;
@@ -1026,23 +1185,23 @@
      if (bf16_cache_limit_init) return;
      bf16_cache_limit_init = 1;
 @@ -297,7 +355,7 @@
-
+ 
      float *dst = (float *)malloc(bytes);
      if (!dst) return NULL;
 -    bf16_to_f32_buf(dst, src, n);
 +    bridge_bf16_to_f32(dst, src, n);
-
+ 
      if (bf16_cache_len == bf16_cache_cap) {
          int new_cap = bf16_cache_cap > 0 ? bf16_cache_cap * 2 : 256;
 @@ -325,7 +383,7 @@
-
+ 
      float *scratch = bf16_get_scratch(n);
      if (!scratch) return NULL;
 -    bf16_to_f32_buf(scratch, src, n);
 +    bridge_bf16_to_f32(scratch, src, n);
      return scratch;
  }
-
+ 
 @@ -573,16 +631,24 @@
              for (int kj = 0; kj < kw; kj++) {
                  int col_row = (ic * kh + ki) * kw + kj;
@@ -1077,13 +1236,13 @@
          }
 @@ -598,7 +664,8 @@
      int spatial_out = h_out * w_out;
-
+ 
      /* im2col: input -> column matrix [patch_size, spatial_out] */
 -    float *cols = (float *)malloc((size_t)patch_size * spatial_out * sizeof(float));
 +    float *cols = bf16_get_scratch((size_t)patch_size * spatial_out);
 +    if (!cols) return;
      im2col(in, cols, c_in, h_in, w_in, kh, kw, stride, padding, h_out, w_out);
-
+ 
      /* GEMM: weight[c_out, patch_size] @ cols[patch_size, spatial_out] = out[c_out, spatial_out] */
 @@ -618,8 +685,6 @@
          }
@@ -1091,13 +1250,13 @@
  #endif
 -
 -    free(cols);
-
+ 
      /* Add bias */
      if (bias) {
 @@ -883,7 +948,7 @@
      }
  }
-
+ 
 -void qwen_gelu(float *x, int n) {
 +static void gelu_range(float *x, int n) {
      for (int i = 0; i < n; i++) {
@@ -1106,7 +1265,7 @@
 @@ -892,6 +957,22 @@
      }
  }
-
+ 
 +typedef struct { float *x; int n; } gelu_task_t;
 +
 +static void gelu_worker(int tid, int threads, void *arg) {

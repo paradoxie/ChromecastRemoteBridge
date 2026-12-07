@@ -44,9 +44,8 @@ private func inode(_ url: URL) throws -> UInt64? {
 
 func install(_ source: URL, at target: URL) throws {
     let fm = FileManager.default
-    guard source.resolvingSymlinksInPath() != target.resolvingSymlinksInPath(),
-          target.pathExtension == "app", let sourceBundle = Bundle(url: source),
-          let identifier = sourceBundle.bundleIdentifier, sourceBundle.executableURL != nil else {
+    guard source.resolvingSymlinksInPath() != target.resolvingSymlinksInPath(), target.pathExtension == "app",
+          let sourceBundle = Bundle(url: source), let identifier = sourceBundle.bundleIdentifier, sourceBundle.executableURL != nil else {
         throw InstallFailure("应用包或安装位置无效")
     }
     let parent = target.deletingLastPathComponent()
@@ -58,6 +57,7 @@ func install(_ source: URL, at target: URL) throws {
     let staged = staging.appendingPathComponent(target.lastPathComponent)
     let journal = staging.appendingPathComponent("transaction.json")
     let installedPath = target.resolvingSymlinksInPath().standardizedFileURL.path
+
     func running() -> [NSRunningApplication] {
         NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
             !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == installedPath
@@ -68,24 +68,19 @@ func install(_ source: URL, at target: URL) throws {
         guard waitFor(5, until: { running().isEmpty }) else { throw InstallFailure("应用未能正常退出") }
     }
     func publish(overwriting: Bool) throws {
-        let flags = UInt32(overwriting ? RENAME_SWAP : RENAME_EXCL)
-        guard renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, target.path, flags) == 0 else {
+        guard renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, target.path, UInt32(overwriting ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
     func launch() throws -> pid_t {
         try run("/usr/bin/open", ["-g", "-n", target.path])
         guard waitFor(8, until: { running().contains(where: \.isFinishedLaunching) }),
-              let pid = running().first(where: \.isFinishedLaunching)?.processIdentifier else {
-            throw InstallFailure("应用未能启动")
-        }
+              let pid = running().first(where: \.isFinishedLaunching)?.processIdentifier else { throw InstallFailure("应用未能启动") }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
         guard running().contains(where: { $0.processIdentifier == pid }) else { throw InstallFailure("应用启动后退出") }
         return pid
     }
-    func record(_ state: InstallTransaction) throws {
-        try JSONEncoder().encode(state).write(to: journal, options: .atomic)
-    }
+    func record(_ state: InstallTransaction) throws { try JSONEncoder().encode(state).write(to: journal, options: .atomic) }
     func recover(_ state: InstallTransaction) throws {
         guard state.identifier == identifier else { throw InstallFailure("安装事务属于其他应用") }
         let current = try inode(target)
@@ -101,29 +96,13 @@ func install(_ source: URL, at target: URL) throws {
         if !state.committed, state.wasRunning, running().isEmpty { _ = try launch() }
         try fm.removeItem(at: staging)
     }
+
     if try inode(staging) != nil {
         if fm.fileExists(atPath: journal.path) {
             try recover(JSONDecoder().decode(InstallTransaction.self, from: Data(contentsOf: journal)))
         } else {
             guard try fm.contentsOfDirectory(atPath: staging.path).isEmpty else { throw InstallFailure("已有未识别的安装备份") }
             try fm.removeItem(at: staging)
-        }
-    }
-    func cleanLegacyBackups() {
-        let prefix = "." + target.lastPathComponent + "-"
-        guard let entries = try? fm.contentsOfDirectory(atPath: parent.path) else { return }
-        for name in entries where name.hasPrefix(prefix) {
-            let suffix = String(name.dropFirst(prefix.count))
-            guard UUID(uuidString: suffix)?.uuidString == suffix else { continue }
-            let folder = parent.appendingPathComponent(name)
-            let backup = folder.appendingPathComponent(target.lastPathComponent)
-            var info = stat()
-            guard lstat(folder.path, &info) == 0, info.st_uid == getuid(),
-                  info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700,
-                  (try? fm.contentsOfDirectory(atPath: folder.path)) == [target.lastPathComponent],
-                  (try? inode(backup)) != nil, Bundle(url: backup)?.bundleIdentifier == identifier,
-                  (try? run("/usr/bin/codesign", ["--verify", "--deep", "--strict", backup.path])) != nil else { continue }
-            try? fm.removeItem(at: folder)
         }
     }
     let previous = try inode(target)
@@ -142,7 +121,18 @@ func install(_ source: URL, at target: URL) throws {
         state.committed = true
         try record(state)
         try fm.removeItem(at: staging)
-        cleanLegacyBackups()
+        let prefix = "." + target.lastPathComponent + "-"
+        for name in (try? fm.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix(prefix) {
+            let suffix = String(name.dropFirst(prefix.count))
+            guard UUID(uuidString: suffix)?.uuidString == suffix else { continue }
+            let folder = parent.appendingPathComponent(name), backup = folder.appendingPathComponent(target.lastPathComponent)
+            var info = stat()
+            guard lstat(folder.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700,
+                  (try? fm.contentsOfDirectory(atPath: folder.path)) == [target.lastPathComponent], (try? inode(backup)) != nil,
+                  Bundle(url: backup)?.bundleIdentifier == identifier,
+                  (try? run("/usr/bin/codesign", ["--verify", "--deep", "--strict", backup.path])) != nil else { continue }
+            try? fm.removeItem(at: folder)
+        }
         print("已安装并启动 \(target.path)（PID \(pid)）")
     } catch let failure {
         if fm.fileExists(atPath: staging.path) {

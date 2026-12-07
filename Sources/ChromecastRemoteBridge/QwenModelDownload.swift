@@ -13,12 +13,8 @@ struct QwenModelDownload {
     var sources: [URL] = QwenModel.fast.sources
     var configuration: URLSessionConfiguration = {
         let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 24 * 3600
+        config.httpCookieStorage = nil; config.urlCredentialStorage = nil; config.urlCache = nil
+        config.waitsForConnectivity = true; config.timeoutIntervalForRequest = 30; config.timeoutIntervalForResource = 24 * 3600
         return config
     }()
     var freeSpace: (URL) throws -> Int? = { url in
@@ -31,22 +27,17 @@ struct QwenModelDownload {
     var payload: URL { work.appendingPathComponent("files") }
     var automatic: URL { work.appendingPathComponent("automatic") }
     static func size(_ url: URL) -> Int {
-        // URLResourceValues 会缓存第一次读取的长度，续传必须使用刚落盘的实际字节数。
         var info = stat()
         return stat(url.path, &info) == 0 ? Int(info.st_size) : 0
     }
     var saved: Int {
-        files.reduce(0) { sum, file in
-            let size = Self.size(payload.appendingPathComponent(file.name))
-            return sum + (size <= file.size ? size : 0)
-        }
+        files.reduce(0) { sum, file in let s = Self.size(payload.appendingPathComponent(file.name)); return sum + (s <= file.size ? s : 0) }
     }
 
     func lock() throws -> FileHandle {
         let parent = directory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        let path = parent.appendingPathComponent(".\(directory.lastPathComponent).lock").path
-        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(parent.appendingPathComponent(".\(directory.lastPathComponent).lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw TransferError.busy }
@@ -56,7 +47,6 @@ struct QwenModelDownload {
     func run(report: @escaping Report) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: payload, withIntermediateDirectories: true)
-        // A shared lock sequences space commitments for models stored on the same volume.
         let fd = Darwin.open(directory.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(fd) }
@@ -66,12 +56,10 @@ struct QwenModelDownload {
             try await Task.sleep(for: .milliseconds(500))
         }
         try Task.checkCancellation()
-        var missing: [File] = []
-        var reused = 0
+        var missing: [File] = [], reused = 0
         for file in files {
             try Task.checkCancellation()
-            let part = payload.appendingPathComponent(file.name)
-            let existing = directory.appendingPathComponent(file.name)
+            let part = payload.appendingPathComponent(file.name), existing = directory.appendingPathComponent(file.name)
             if Self.size(part) >= file.size {
                 report(.verifying(file.name), saved)
                 if Self.size(part) == file.size, try QwenModelStore.digest(part) == file.sha { continue }
@@ -81,14 +69,9 @@ struct QwenModelDownload {
                 report(.verifying(file.name), saved)
                 if try QwenModelStore.digest(existing) == file.sha {
                     if fm.fileExists(atPath: part.path) { try fm.removeItem(at: part) }
-                    // 已校验文件只读复用；新模型发布前，原来的听写引擎仍可使用旧目录。
                     do { try fm.linkItem(at: existing, to: part) }
-                    catch {
-                        try checkSpace()
-                        try fm.copyItem(at: existing, to: part)
-                    }
-                    reused += 1
-                    continue
+                    catch { try checkSpace(); try fm.copyItem(at: existing, to: part) }
+                    reused += 1; continue
                 }
                 try? Data().write(to: directory.appendingPathComponent(QwenModelStore.repairMarker), options: .atomic)
             }
@@ -99,7 +82,6 @@ struct QwenModelDownload {
         for file in missing { try await fetch(file, report: report) }
         try Task.checkCancellation()
         report(.installing, total)
-        // 交换目录后若进程退出，暂存目录里可能留下旧模型的修复标记和其他文件。
         let names = Set(files.map(\.name))
         for item in try fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil) where !names.contains(item.lastPathComponent) {
             try fm.removeItem(at: item)
@@ -117,18 +99,16 @@ struct QwenModelDownload {
     }
 
     private func fetch(_ file: File, report: @escaping Report) async throws {
-        let part = payload.appendingPathComponent(file.name)
-        let base = saved - Self.size(part)
+        let part = payload.appendingPathComponent(file.name), base = saved - Self.size(part)
         var fullOnly = Set<Int>(), corrupt = Set<Int>(), cooldown: [Int: Date] = [:]
-        var lastError: Error = URLError(.cannotConnectToHost)
-        var rounds = 0, checkpoint = Self.size(part)
+        var lastError: Error = URLError(.cannotConnectToHost), rounds = 0, checkpoint = Self.size(part)
         while rounds < 3 {
             try Task.checkCancellation()
             var offline = false, changedMode = false
             let eligible = sources.indices.filter { !corrupt.contains($0) }
             guard !eligible.isEmpty else { throw TransferError.integrity(file.name) }
-            let order = eligible.filter { !fullOnly.contains($0) } + eligible.filter { fullOnly.contains($0) }
-            for i in order where (cooldown[i] ?? .distantPast) <= Date() {
+            for i in eligible.filter({ !fullOnly.contains($0) }) + eligible.filter({ fullOnly.contains($0) })
+                where (cooldown[i] ?? .distantPast) <= Date() {
                 let label = i == 0 ? "主下载源" : "备用下载源"
                 do {
                     var offset = Self.size(part)
@@ -152,7 +132,6 @@ struct QwenModelDownload {
                     report(.verifying(file.name), base + offset)
                     if try QwenModelStore.digest(part) == file.sha { return }
                     try FileManager.default.removeItem(at: part)
-                    // 旧断点也可能损坏，只有从零获取的文件才足以判定下载源返回了坏数据。
                     if resumed { changedMode = true } else { corrupt.insert(i) }
                     lastError = TransferError.integrity(file.name)
                     report(.waiting("校验未通过，正在重新获取该文件"), base)
@@ -160,11 +139,8 @@ struct QwenModelDownload {
                     try Task.checkCancellation()
                     if Self.isDiskError(error) { throw error }
                     lastError = error
-                    switch error {
-                    case TransferError.noRange: changedMode = fullOnly.insert(i).inserted || changedMode
-                    case TransferError.http(_, let retry?) where retry > 0: cooldown[i] = Date().addingTimeInterval(retry)
-                    default: break
-                    }
+                    if case TransferError.noRange = error { changedMode = fullOnly.insert(i).inserted || changedMode }
+                    else if case TransferError.http(_, let retry?) = error, retry > 0 { cooldown[i] = Date().addingTimeInterval(retry) }
                     if Self.isTransientNetworkError(error) { offline = true }
                 }
             }
@@ -175,9 +151,8 @@ struct QwenModelDownload {
             guard rounds < 3 else { throw lastError }
             let earliest = eligible.filter { !corrupt.contains($0) }.map { cooldown[$0]?.timeIntervalSinceNow ?? 0 }.min() ?? 0
             if changedMode, earliest <= 0 { continue }
-            let delay = max(earliest, offline ? 3 : Double(rounds * 2))
             report(.waiting(offline ? "等待网络恢复" : "下载暂时中断，稍后自动重试"), base + current)
-            try await Task.sleep(for: .seconds(delay))
+            try await Task.sleep(for: .seconds(max(earliest, offline ? 3 : Double(rounds * 2))))
             try checkSpace()
         }
     }
@@ -188,17 +163,13 @@ struct QwenModelDownload {
             return [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
                     NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(e.code)
         }
-        if e.domain == NSPOSIXErrorDomain {
-            return [ETIMEDOUT, ECONNRESET, ECONNREFUSED, ENETDOWN, ENETUNREACH, EHOSTUNREACH, EPIPE].map(Int.init).contains(e.code)
-        }
-        return false
+        return e.domain == NSPOSIXErrorDomain && [ETIMEDOUT, ECONNRESET, ECONNREFUSED, ENETDOWN, ENETUNREACH, EHOSTUNREACH, EPIPE].map(Int.init).contains(e.code)
     }
 
     static func isDiskError(_ error: Error) -> Bool {
         let e = error as NSError
         if e.domain == NSCocoaErrorDomain { return (0..<1024).contains(e.code) }
-        guard e.domain == NSPOSIXErrorDomain else { return false }
-        return [ENOSPC, EDQUOT, EACCES, EPERM, EROFS, EIO, ENOENT, ENOTDIR, EISDIR, EMFILE, ENFILE, EFBIG, EBADF].map(Int.init).contains(e.code)
+        return e.domain == NSPOSIXErrorDomain && [ENOSPC, EDQUOT, EACCES, EPERM, EROFS, EIO, ENOENT, ENOTDIR, EISDIR, EMFILE, ENFILE, EFBIG, EBADF].map(Int.init).contains(e.code)
     }
 }
 
@@ -206,11 +177,11 @@ enum TransferError: LocalizedError {
     case busy, noRange, invalidResponse, integrity(String), space(Int), http(Int, TimeInterval?)
     var errorDescription: String? {
         switch self {
-        case .busy: return "另一个 App 实例正在管理这个模型"
-        case .noRange, .invalidResponse: return "下载源返回的数据范围不正确"
-        case .integrity(let file): return "\(file) 校验未通过"
-        case .space(let bytes): return "磁盘空间不足，请再释放 \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .decimal))"
-        case .http(let code, _): return "下载源暂时不可用（HTTP \(code)）"
+        case .busy: "另一个 App 实例正在管理这个模型"
+        case .noRange, .invalidResponse: "下载源返回的数据范围不正确"
+        case .integrity(let file): "\(file) 校验未通过"
+        case .space(let bytes): "磁盘空间不足，请再释放 \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .decimal))"
+        case .http(let code, _): "下载源暂时不可用（HTTP \(code)）"
         }
     }
 }
@@ -239,9 +210,7 @@ private final class ModelHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
                 task.resume()
                 if Task.isCancelled { task.cancel() }
             }
-        } onCancel: {
-            session.getAllTasks { $0.forEach { $0.cancel() } }
-        }
+        } onCancel: { session.getAllTasks { $0.forEach { $0.cancel() } } }
         try Task.checkCancellation()
     }
 
@@ -261,18 +230,17 @@ private final class ModelHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
                 guard header.hasPrefix("bytes "), fields.count == 2, Int(fields[1]) == size, limits.count == 2,
                       let start = Int(limits[0]), start == (range ? offset : 0),
                       let last = Int(limits[1]), last >= start, last < size else { throw TransferError.invalidResponse }
-                cursor = start; end = last + 1
+                (cursor, end) = (start, last + 1)
             case 200:
                 if range { throw TransferError.noRange }
-                cursor = 0; end = size
+                (cursor, end) = (0, size)
             case 416 where range: throw TransferError.noRange
             default:
                 let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap { value -> TimeInterval? in
                     if let seconds = Double(value), seconds.isFinite { return min(86_400, max(0, seconds)) }
-                    let format = DateFormatter()
-                    format.locale = Locale(identifier: "en_US_POSIX"); format.timeZone = TimeZone(secondsFromGMT: 0)
-                    format.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss zzz"
-                    return format.date(from: value)?.timeIntervalSinceNow
+                    let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(secondsFromGMT: 0)
+                    f.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss zzz"
+                    return f.date(from: value)?.timeIntervalSinceNow
                 }
                 throw TransferError.http(http.statusCode, retry)
             }
@@ -285,10 +253,7 @@ private final class ModelHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
             guard try handle?.seekToEnd() == UInt64(offset) else { throw TransferError.invalidResponse }
             if cursor < offset { progress("下载源不支持续传，正在跳过已保存部分", offset) }
             completionHandler(.allow)
-        } catch {
-            failure = error
-            completionHandler(.cancel)
-        }
+        } catch { failure = error; completionHandler(.cancel) }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -299,10 +264,7 @@ private final class ModelHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
             if skip < data.count { try handle.write(contentsOf: data.dropFirst(skip)) }
             cursor += data.count
             let now = ProcessInfo.processInfo.systemUptime
-            if cursor > offset, now - lastReport >= 0.25 || cursor == end {
-                lastReport = now
-                progress(nil, cursor)
-            }
+            if cursor > offset, now - lastReport >= 0.25 || cursor == end { lastReport = now; progress(nil, cursor) }
         } catch { failure = error; dataTask.cancel() }
     }
 

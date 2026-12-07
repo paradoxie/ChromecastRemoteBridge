@@ -35,7 +35,6 @@ trap 'rm -rf "$native_build"' EXIT
 cp "${sources[@]}" "${headers[@]}" "$native_build/"
 cd "$native_build"
 patch -s -F 0 -p1 < "$root/Native/qwen-asr.patch"
-patch -s -F 0 -p1 < "$root/Native/qwen-performance.patch"
 xcrun clang -target arm64-apple-macosx14.0 -mcpu=apple-m1 -O3 -ffast-math -DUSE_BLAS -DACCELERATE_NEW_LAPACK -I"$root/Native" \
     -dynamiclib -install_name @rpath/libQwenASR.dylib -framework Accelerate "${sources[@]}" "$root/Native/DictationGPU.c" \
     -o "$app/Contents/Frameworks/libQwenASR.dylib"
